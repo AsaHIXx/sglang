@@ -129,6 +129,10 @@ class DllmAlgorithm:
         input_ids = forward_batch.input_ids.view(batch_size, self.block_size)
         return input_ids != self.mask_id
 
+    def _step_from_output(self, model_runner, forward_batch, output, states):
+        """Some reveal policies also consume the preview hidden states."""
+        return self.step(forward_batch, output.full_logits, states)
+
     def _run_sync(
         self, model_runner: ModelRunner, forward_batch: ForwardBatch
     ) -> DllmRunOutput:
@@ -147,7 +151,9 @@ class DllmAlgorithm:
         if _is_npu or (self.reuse_forward_metadata and out.can_run_graph):
             forward_batch.mark_forward_metadata_ready(replan_equivalent=not _is_npu)
         for _ in range(self.max_steps(self.block_size)):
-            done = self.step(forward_batch, out.logits_output.full_logits, states)
+            done = self._step_from_output(
+                model_runner, forward_batch, out.logits_output, states
+            )
             if all(done):
                 break
             self.prepare_inputs(model_runner, forward_batch, states)
@@ -181,7 +187,9 @@ class DllmAlgorithm:
 
         self.prepare_inputs(model_runner, forward_batch, states)
         out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
-        done = self.step(forward_batch, out.logits_output.full_logits, states)
+        done = self._step_from_output(
+            model_runner, forward_batch, out.logits_output, states
+        )
 
         accept_length_per_req_cpu = [self.block_size if d else 0 for d in done]
         next_token_ids_list = forward_batch.input_ids.view(

@@ -143,6 +143,18 @@ def handle_attention_flashinfer(attn, forward_batch):
 
 
 def handle_attention_fa3(attn, forward_batch):
+    # Prefix length changes on each replay. Keep the fixed preview on the
+    # paged MLA path even when capture sees an empty prefix.
+    if (
+        forward_batch.forward_mode == ForwardMode.DLLM_EXTEND
+        and forward_batch.is_llada3_preview
+    ):
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        if get_is_capture_mode():
+            return _dispatch_mla_subtype(attn, forward_batch)
     # when deterministic inference is enabled, use MLA
     if get_exec().deterministic.enable_deterministic_inference:
         return _dispatch_mla_subtype(attn, forward_batch)

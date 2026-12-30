@@ -10,6 +10,7 @@ from typing import (
 
 import msgspec
 
+from sglang.srt.arg_groups.argparse_actions import OptionalBooleanAction
 from sglang.srt.arg_groups.arg_utils import (
     A,
     Arg,
@@ -31,7 +32,7 @@ class Spec(msgspec.Struct):
     # -------------------------------------------------------------------------
     speculative_algorithm: A[
         Optional[str],
-        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO. DSPINE uses the DFLASH runtime. Or any name registered via `SpeculativeAlgorithm.register`.",
+        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO, LLADA3. DSPINE uses the DFLASH runtime. Or any name registered via `SpeculativeAlgorithm.register`.",
     ] = None
     uno_lora_path: A[Optional[str], "Path to the UNO draft LoRA checkpoint."] = None
     speculative_draft_model_path: A[
@@ -67,6 +68,100 @@ class Spec(msgspec.Struct):
     speculative_num_draft_tokens: A[
         Optional[int],
         "The number of tokens sampled from the draft model in Speculative Decoding.",
+    ] = None
+    llada3_fast: A[
+        Optional[Literal["auto", "ar", "bd", "self-spec"]],
+        Arg(
+            nargs="?",
+            const="auto",
+            resolvable=True,
+            help="Select LLaDA3 AR, block diffusion or self-speculation. "
+            "With no value or auto, infer the mode from the algorithm flags (default AR). "
+            "Eligible self-spec servers switch between B8 and B16 at decode time. "
+            "Prefill graphs remain opt-in.",
+        ),
+    ] = None
+    # Keep a 16-token reservation even when the current batch uses B8.
+    llada3_batch_decode: A[bool, Arg(no_cli=True, resolvable=True)] = False
+    llada3_packed_vl: A[bool, Arg(no_cli=True, resolvable=True)] = False
+    llada3_vision_path: A[
+        Optional[str],
+        Arg(
+            help="Load a local Ling-3.2-air vision encoder for single-image LLaDA3 "
+            "chat. Packed LLaDA3 Air VL checkpoints supply this path automatically.",
+            resolvable=True,
+        ),
+    ] = None
+    disable_llada3_vision: A[
+        bool,
+        "Serve packed LLaDA3 Air VL language weights only. Reject media inputs "
+        "and skip loading the vision tower and projector.",
+    ] = False
+    disable_llada3_correction_head: A[
+        bool,
+        "Skip the correction head embedded in a unified LLaDA3 Air checkpoint.",
+    ] = False
+    llada3_correction_head: A[
+        Optional[str],
+        Arg(
+            resolvable=True,
+            help="Local registered proposal head for LLADA3 rejection sampling. "
+            "Overrides the embedded head. Air TP1/2/4/8 and Tiny R-709 TP1/2 support up to 32 slots.",
+        ),
+    ] = None
+    llada3_adaptive_verify: A[
+        Optional[bool],
+        Arg(
+            help="Adapt the causal verify window to 4, 8 or 16 positions for sampled "
+            "single-request LLADA3 correction heads. The draft stays at 16.",
+            action=OptionalBooleanAction,
+            fallback=False,
+        ),
+    ] = None
+    llada3_overlap_draft: A[
+        Optional[bool],
+        Arg(
+            help="Start the next sampled LLaDA3 draft during CPU output processing. "
+            "Requires the single-row B16 path and full decode CUDA graphs.",
+            action=OptionalBooleanAction,
+            fallback=False,
+        ),
+    ] = None
+    llada3_sharded_vocab: A[
+        Optional[bool],
+        Arg(
+            help="Filter LLaDA3 proposal and target logits on vocabulary shards "
+            "before gathering candidates. Requires a B16 single-request or B8 "
+            "batched sampler, TP2/4/8 and full decode CUDA graphs.",
+            action=OptionalBooleanAction,
+            fallback=False,
+        ),
+    ] = None
+    llada3_air_fused_moe: A[
+        bool,
+        Arg(
+            help="Use fused BF16 routing and expert layouts for sampled LLaDA3 Air "
+            "on SM90 for TP4 TVCE B16, TP1/2/4 B8 drafts and TP4 B8 verification. "
+            "Requires --llada3-fast self-spec and a registered correction head. "
+            "Other shapes use the standard router. Numerical rounding can change sampled tokens.",
+        ),
+    ] = False
+    llada3_air_fused_draft: A[
+        bool,
+        Arg(
+            help="Fuse BF16 MoE routing only in sampled LLaDA3 Air drafts. "
+            "Uses the same eligibility checks as --llada3-air-fused-moe "
+            "and keeps the standard causal verifier. Choose only one fusion flag. "
+            "Rounding can change sampled tokens.",
+        ),
+    ] = False
+    llada3_draft_expert_capacity: A[
+        Optional[int],
+        Arg(
+            help="Limit each bidirectional LLaDA3 draft block to 16 routed experts. "
+            "Use 0 to disable. Causal routing is unchanged.",
+            choices=[0, 16],
+        ),
     ] = None
     speculative_dflash_block_size: A[
         Optional[int],
@@ -327,7 +422,9 @@ class Spec(msgspec.Struct):
     speculative_ngram_capacity: A[
         int,
         "The cache capacity for ngram speculative decoding.",
-    ] = 10 * 1000 * 1000
+    ] = (
+        10 * 1000 * 1000
+    )
     speculative_ngram_external_corpus_path: A[
         Optional[str],
         "Path to an external JSONL corpus to pre-load into SAM at startup. Additional corpora can be added at runtime via POST /add_external_corpus.",

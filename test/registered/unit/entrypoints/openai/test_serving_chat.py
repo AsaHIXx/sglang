@@ -4285,6 +4285,46 @@ class ServingChatTestCase(CustomTestCase):
             [[0, 1], [1, 1]],
         )
 
+    def test_usage_tpf_counts_only_the_last_cumulative_frame_per_choice(self):
+        from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
+
+        first, second = _spec_result(0), _spec_result(1)
+        first["meta_info"].update(completion_tokens=11, dllm_decode_forward_count=4)
+        second["meta_info"].update(completion_tokens=5, dllm_decode_forward_count=2)
+
+        async def mock_generate():
+            partial = _spec_result(0)
+            partial["text"] = "cho"
+            partial["meta_info"].update(
+                completion_tokens=3, dllm_decode_forward_count=2, finish_reason=None
+            )
+            yield partial
+            yield second
+            yield first
+
+        self.tm.generate_request.return_value = mock_generate()
+        req = _user_request(
+            max_tokens=100,
+            n=2,
+            stream=True,
+            stream_options=StreamOptions(
+                include_usage=True, continuous_usage_stats=True
+            ),
+        )
+        parsed = self._parse_chunks(self._run_chat_stream(Mock(), req))
+        per_chunk = [c["usage"] for c in parsed if c["choices"] and c.get("usage")]
+        self.assertIn(1.5, [usage.get("tpf") for usage in per_chunk])
+        summary = next(
+            c["usage"] for c in parsed if not c["choices"] and c.get("usage")
+        )
+        full = UsageProcessor.calculate_response_usage([first, second], n_choices=2)
+        self.assertEqual(summary["tpf"], 16 / 6)
+        self.assertEqual(summary["tpf"], full.tpf)
+        self.assertEqual(summary["prompt_tokens"], 10)
+        for counts in ({}, {"dllm_decode_forward_count": 0}):
+            usage = UsageProcessor.calculate_token_usage(10, 1, **counts)
+            self.assertNotIn("tpf", usage.model_dump())
+
     def _collect_continuous_usage(self, cached_tokens):
         content = {
             "text": "Hello",

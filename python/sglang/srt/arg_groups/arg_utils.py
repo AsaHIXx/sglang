@@ -363,6 +363,8 @@ def add_cli_args_from_dataclass(parser, cls, *, fields: list[str] | None = None)
             kwargs = dict(
                 type=type_func, choices=choices, help=arg_meta.help, **dest_kwarg
             )
+            if arg_meta.nargs:
+                kwargs["nargs"] = arg_meta.nargs
             if default is not _MISSING:
                 kwargs["default"] = default
             if arg_meta.const is not None:

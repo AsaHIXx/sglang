@@ -25,6 +25,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager, suppress
+from itertools import chain
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -618,6 +619,11 @@ class DefaultModelLoader(BaseModelLoader):
         extra weights; the model's load_weights still owns mapping and loading.
         """
 
+        # An optional local index selection. Whole files use the normal loader.
+        # Mixed files must be opened separately to avoid reading unused tensors.
+        safetensors_shards: Optional[frozenset[str]] = None
+        safetensors_partial_shards: Optional[dict[str, tuple[str, ...]]] = None
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -633,7 +639,29 @@ class DefaultModelLoader(BaseModelLoader):
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
                 is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
+                safetensors_shards=getattr(model_config, "safetensors_shards", None),
+                safetensors_partial_shards=getattr(
+                    model_config, "safetensors_partial_shards", None
+                ),
             )
+
+        def validate_reload_layout(self, original_path: str) -> None:
+            # The subset was computed from the original index. A different
+            # partition could silently move required weights into excluded files.
+            if (
+                not self.safetensors_partial_shards
+                or original_path == self.model_or_path
+            ):
+                return
+
+            def weight_map(root):
+                with open(os.path.join(root, SAFE_WEIGHTS_INDEX_NAME), "rb") as index:
+                    return json.load(index)["weight_map"]
+
+            if weight_map(original_path) != weight_map(self.model_or_path):
+                raise ValueError(
+                    "Cannot reload mixed safetensors shards with a different weight map"
+                )
 
     @dataclasses.dataclass(frozen=True)
     class ResolvedSource:
@@ -812,6 +840,18 @@ class DefaultModelLoader(BaseModelLoader):
         return hf_folder, hf_weights_files, use_safetensors
 
     def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
+        # Exclude mixed shards before either startup or iterator prefetch.
+        partial = source.safetensors_partial_shards or {}
+        if source.safetensors_shards is not None or partial:
+            whole = source.safetensors_shards or frozenset()
+            available = {os.path.basename(path) for path in files}
+            if not whole.isdisjoint(partial) or not available.issuperset(
+                whole | partial.keys()
+            ):
+                raise ValueError(
+                    f"Incomplete safetensors shard selection in {source.model_or_path}"
+                )
+            files = [path for path in files if os.path.basename(path) in whole]
         # Prefixing and draft layer remapping happen after file iteration.
         if source.prefix or self.load_config.draft_model_idx is not None:
             return files
@@ -819,6 +859,17 @@ class DefaultModelLoader(BaseModelLoader):
             hf_weights_files=files,
             is_unused_weight=source.is_unused_weight,
         )
+
+    @staticmethod
+    def _partial_safetensors_weights(folder: str, partial: dict[str, tuple[str, ...]]):
+        from safetensors import safe_open
+
+        for shard, keys in partial.items():
+            with safe_open(
+                os.path.join(folder, shard), framework="pt", device="cpu"
+            ) as f:
+                for key in keys:
+                    yield key, f.get_tensor(key)
 
     def _get_weights_iterator(
         self,
@@ -855,9 +906,19 @@ class DefaultModelLoader(BaseModelLoader):
             hf_folder = resolved_source.hf_folder
             hf_weights_files = list(resolved_source.weight_files)
             use_safetensors = resolved_source.use_safetensors
+        partial = source.safetensors_partial_shards
+        if not use_safetensors and (source.safetensors_shards is not None or partial):
+            raise ValueError("Shard selection requires safetensors checkpoints")
+        checkpoint_files = tuple(hf_weights_files)
+        if partial:
+            if get_model().weight_loader_disable_mmap:
+                raise ValueError(
+                    "Mixed safetensors shards require mmap. Remove --weight-loader-disable-mmap."
+                )
+            checkpoint_files += tuple(os.path.join(hf_folder, name) for name in partial)
         _checkpoint_files[(source.model_or_path, source.revision)] = (
             hf_folder,
-            tuple(hf_weights_files),
+            checkpoint_files,
         )
 
         row_fp8_precision = (
@@ -873,7 +934,10 @@ class DefaultModelLoader(BaseModelLoader):
             else False
         )
 
-        if self.load_config.load_format == LoadFormat.NPCACHE:
+        if partial and not hf_weights_files:
+            # A selection may contain only named tensors, with no full shards.
+            weights_iterator = iter(())
+        elif self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
             assert use_safetensors is False
             weights_iterator = np_cache_weights_iterator(
@@ -1013,6 +1077,11 @@ class DefaultModelLoader(BaseModelLoader):
                 )
             else:
                 weights_iterator = pt_weights_iterator(hf_weights_files)
+
+        if partial:
+            weights_iterator = chain(
+                weights_iterator, self._partial_safetensors_weights(hf_folder, partial)
+            )
 
         if self.load_config.draft_model_idx is not None:
             return self._filter_mtp_weights(

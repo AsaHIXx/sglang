@@ -66,6 +66,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_model,
+    get_observability,
     get_parallel,
     get_schedule,
     get_serving,
@@ -681,6 +682,14 @@ class TpModelWorker(BaseTpWorker):
         if self.dllm_algorithm.fdfo and batch is not None:
             algo_states = [req.dllm_algo_state for req in batch.reqs]
 
+        count_forwards = (
+            batch is not None
+            and get_exec().dllm.dllm_algorithm == "LLaDA3LowConfidence"
+            and get_observability().enable_dllm_tpf
+        )
+        if count_forwards:
+            start_forward_id = self.model_runner.forward_pass_id
+
         (
             logits_output,
             next_token_ids,
@@ -688,6 +697,15 @@ class TpModelWorker(BaseTpWorker):
             dllm_algo_state,
             can_run_cuda_graph,
         ) = self.dllm_algorithm.run(self.model_runner, forward_batch, algo_states)
+
+        if count_forwards:
+            # A synchronous step can denoise several times. The later causal
+            # pass charges only rows re-encoding generated IDs, never prompts.
+            count = self.model_runner.forward_pass_id - start_forward_id
+            preview = forward_batch.forward_mode.is_dllm_extend()
+            for req in batch.reqs:
+                if preview or req.extend_end > len(req.origin_input_ids):
+                    req.dllm_decode_forward_count += count
 
         return GenerationBatchResult(
             logits_output=logits_output,

@@ -295,6 +295,7 @@ class SchedulerMetricsReporter:
         # `*_correct_drafts` counts accepted draft proposals only.
         self.spec_num_accept_tokens = 0  # per-log-interval
         self.spec_num_correct_drafts = 0
+        self.spec_num_proposed_drafts: Optional[int] = None
         self.spec_num_forward_ct = 0
         self.spec_total_num_accept_tokens = 0  # lifetime
         self.spec_total_num_forward_ct = 0
@@ -578,12 +579,31 @@ class SchedulerMetricsReporter:
         num_accept_tokens: int,
         num_block_accept_tokens: int = 0,
         num_cap_tokens: int = 0,
+        num_proposed_drafts_per_req: Optional[int] = None,
     ):
         self.spec_num_accept_tokens += num_accept_tokens
         self.spec_num_correct_drafts += num_correct_drafts
+        if num_proposed_drafts_per_req is not None:
+            self.spec_num_proposed_drafts = (
+                self.spec_num_proposed_drafts or 0
+            ) + bs * num_proposed_drafts_per_req
         self.spec_num_forward_ct += bs
         self.spec_num_block_accept_tokens += num_block_accept_tokens
         self.spec_num_cap_tokens += num_cap_tokens
+
+    def _spec_accept_rate(self) -> float:
+        total_draft_tokens = self.spec_num_proposed_drafts
+        if total_draft_tokens is None:
+            if get_spec().speculative_num_draft_tokens:
+                draft_per_round = get_spec().speculative_num_draft_tokens - 1
+            else:
+                draft_per_round = get_spec().speculative_num_steps or 0
+            total_draft_tokens = self.spec_num_forward_ct * draft_per_round
+        return (
+            self.spec_num_correct_drafts / total_draft_tokens
+            if total_draft_tokens > 0
+            else 0
+        )
 
     def _init_estimated_perf_constants(self) -> None:
         model_config = self.scheduler.model_config
@@ -741,6 +761,7 @@ class SchedulerMetricsReporter:
         self.num_generated_tokens = 0
         self.spec_num_accept_tokens = 0
         self.spec_num_correct_drafts = 0
+        self.spec_num_proposed_drafts = None
         self.spec_num_forward_ct = 0
         self.spec_total_num_accept_tokens = 0
         self.spec_total_num_forward_ct = 0
@@ -1000,15 +1021,7 @@ class SchedulerMetricsReporter:
                 if self.spec_num_forward_ct
                 else 0
             )
-            num_correct_drafts = self.spec_num_correct_drafts
-            if get_spec().speculative_num_draft_tokens:
-                draft_per_round = get_spec().speculative_num_draft_tokens - 1
-            else:
-                draft_per_round = get_spec().speculative_num_steps or 0
-            total_draft_tokens = self.spec_num_forward_ct * draft_per_round
-            spec_accept_rate = (
-                num_correct_drafts / total_draft_tokens if total_draft_tokens > 0 else 0
-            )
+            spec_accept_rate = self._spec_accept_rate()
             spec_cap_length = (
                 self.spec_num_cap_tokens / self.spec_num_forward_ct
                 if self.spec_num_forward_ct > 0
@@ -1028,6 +1041,7 @@ class SchedulerMetricsReporter:
             self.spec_total_num_accept_tokens += self.spec_num_accept_tokens
             self.spec_total_num_forward_ct += self.spec_num_forward_ct
             self.spec_num_accept_tokens = self.spec_num_correct_drafts = 0
+            self.spec_num_proposed_drafts = None
             self.spec_num_forward_ct = 0
             self.spec_num_block_accept_tokens = 0
             self.spec_num_cap_tokens = 0

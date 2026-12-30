@@ -236,7 +236,8 @@ def build_model_info_fields(model_config, server_args) -> Dict[str, Any]:
     from sglang.srt.configs.embedding_model_spec import resolved_embedding_plan
 
     result = {
-        "has_image_understanding": model_config.is_image_understandable_model,
+        "has_image_understanding": model_config.is_image_understandable_model
+        or getattr(resolving_view(server_args), "llada3_vision_path", None) is not None,
         "has_audio_understanding": model_config.is_audio_understandable_model,
         "model_type": getattr(model_config.hf_config, "model_type", None),
         "architectures": getattr(model_config.hf_config, "architectures", None),

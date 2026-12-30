@@ -203,6 +203,7 @@ def build_replay_fb_view(
         batch_size=bs,
         forward_mode=capture_forward_mode,
         actual_forward_mode=forward_batch.forward_mode,
+        is_llada3_preview=getattr(forward_batch, "is_llada3_preview", False),
         input_ids=buffers.input_ids[:num_tokens],
         positions=buffers.positions[:num_tokens],
         req_pool_indices=buffers.req_pool_indices[:bs],
@@ -284,6 +285,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     _batched_small_copy = False
 
     dllm_input_preparation = None
+    dllm_token_preview = None
     dllm_attention = None
     # The attention variants, captured at attention_variant_sizes (None: every batch
     # size); class defaults, since runners built without __init__ set neither
@@ -369,8 +371,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.dllm_input_preparation = get_algorithm_cls(
                 self.dllm_config.algorithm
             ).prepare_graph_inputs
+        # LLaDA3 uses a separate causal pass but denoises token IDs, never
+        # input embeddings. Its graph must not commit recurrent state.
+        if self.is_dllm and self.dllm_config.algorithm == "LLaDA3LowConfidence":
+            from sglang.srt.dllm.algorithm.llada3_low_confidence import (
+                LLaDA3LowConfidence,
+            )
+
+            self.dllm_token_preview = LLaDA3LowConfidence
+            self.disable_padding = True
         self.dllm_uses_input_embeds = (
-            self.is_dllm and self.dllm_config.requires_separate_context_encoding
+            self.is_dllm
+            and self.dllm_config.requires_separate_context_encoding
+            and self.dllm_token_preview is None
         )
         self.attn_backend = attn_backend or model_runner.attn_backend
         self.speculative_num_steps = (
@@ -962,6 +975,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def can_run_graph(self, forward_batch: ForwardBatch):
+        if (
+            self.dllm_token_preview is not None
+            and not self.dllm_token_preview.can_replay_preview(
+                forward_batch, self.captured_req_width
+            )
+        ):
+            return False
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
             return False
         # Disable for token embedding overrides (dynamic per-request)
@@ -1292,6 +1312,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,
         )
+        if self.dllm_token_preview is not None:
+            self.dllm_token_preview.prepare_preview_capture(
+                forward_batch, self.captured_req_width
+            )
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
 
         # Trip the coordinator so the hisparse code path is captured into the

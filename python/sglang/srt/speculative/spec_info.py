@@ -59,6 +59,7 @@ class SpeculativeAlgorithm(Enum):
     FROZEN_KV_MTP = auto()
     STANDALONE = auto()
     NGRAM = auto()
+    LLADA3 = auto()
     NONE = auto()
 
     @classmethod
@@ -147,7 +148,11 @@ class SpeculativeAlgorithm(Enum):
         return self == SpeculativeAlgorithm.DFLY
 
     def uses_block_verify(self) -> bool:
-        return self.is_dflash_family() or self.is_dfly()
+        return (
+            self.is_dflash_family()
+            or self.is_dfly()
+            or self is SpeculativeAlgorithm.LLADA3
+        )
 
     def is_standalone(self) -> bool:
         return self == SpeculativeAlgorithm.STANDALONE
@@ -224,10 +229,14 @@ class SpeculativeAlgorithm(Enum):
         return self.is_eagle()
 
     def has_draft_model(self) -> bool:
-        """Whether the worker builds a draft model runner. NGRAM, UNO and DFLY
+        """Whether the worker builds a draft model runner. NGRAM, UNO, DFLY and LLADA3
         propose without a draft model of their own."""
         return not (
-            self.is_none() or self.is_ngram() or self.is_uno() or self.is_dfly()
+            self.is_none()
+            or self.is_ngram()
+            or self.is_uno()
+            or self.is_dfly()
+            or self is SpeculativeAlgorithm.LLADA3
         )
 
     def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:
@@ -298,6 +307,7 @@ class SpeculativeAlgorithm(Enum):
         In-place updated.
         """
         from sglang.srt.arg_groups.speculative_hook import (
+            _handle_llada3,
             _handle_dflash,
             _handle_dfly,
             _handle_dspark,
@@ -313,7 +323,9 @@ class SpeculativeAlgorithm(Enum):
 
         read_ragged_verify_mode()
 
-        if self.is_dflash():
+        if self is SpeculativeAlgorithm.LLADA3:
+            _handle_llada3(server_args)
+        elif self.is_dflash():
             _handle_dflash(server_args)
         elif self.is_dfly():
             _handle_dfly(server_args)
@@ -383,6 +395,10 @@ class SpeculativeAlgorithm(Enum):
         if platform_worker_cls is not None:
             return platform_worker_cls
 
+        if self is SpeculativeAlgorithm.LLADA3:
+            from sglang.srt.speculative.llada3_worker import LLaDA3Worker
+
+            return LLaDA3Worker
         if self.is_dflash():
             # V2 worker drives both overlap and non-overlap (scheduler runs it
             # synchronously when overlap is disabled), same as EAGLE.

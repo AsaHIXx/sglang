@@ -2089,6 +2089,13 @@ class ModelRunner:
         if self.decode_graph_runner_cls is not None:
             return self.decode_graph_runner_cls
 
+        if self.spec_algorithm is SpeculativeAlgorithm.LLADA3:
+            from sglang.srt.speculative.llada3_cuda_graph_runner import (
+                LLaDA3DecodeCudaGraphRunner,
+            )
+
+            return LLaDA3DecodeCudaGraphRunner
+
         if self.spec_algorithm.is_uno():
             from sglang.srt.speculative.uno_cuda_graph_runner import (
                 UnoDecodeCudaGraphRunner,
@@ -2584,6 +2591,8 @@ class ModelRunner:
                 forward_batch.forward_mode.is_extend(include_draft_extend_v2=True)
                 and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
                 and self.prefill_cuda_graph_runner is not None
+                # Image rows and their 3-D positions are request-local, not static inputs.
+                and getattr(forward_batch, "llada3_image", None) is None
                 and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
                 and _prefill_cuda_graph_allows_pooled_positions(
                     self.prefill_cuda_graph_runner, forward_batch

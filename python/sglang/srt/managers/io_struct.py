@@ -1433,6 +1433,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
     initial_reasoning_state: Optional[InitialReasoningStateType] = None
+    # Private, trailing msgspec field. Projected image rows are BF16 bytes,
+    # not externally supplied embeddings or pickled Python objects.
+    llada3_image: Optional[Tuple[int, int, int, bytearray]] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)
@@ -1914,7 +1917,8 @@ class RequestOutputStats(
 ):
     """A request's output values that change only at a few points. Sent on its
     first output, its first after each retraction, and its finished row; a value
-    that changes at any other time shows only on the finished output."""
+    that changes at any other time shows only on the finished output. Diffusion
+    requests reporting per-step forward counts refresh it on each decode row."""
 
     prompt_tokens: int
     cached_tokens: int
@@ -1926,6 +1930,8 @@ class RequestOutputStats(
     # None when metrics are off, for embedding, or when the request's own are off.
     time_stats: Optional[SchedulerOutputTimeStats]
     spec_target_only_ct: int = 0
+    spec_num_proposed_drafts: Optional[int] = None
+    dllm_decode_forward_count: int = 0
 
 
 def flat_top_logprobs_layout(

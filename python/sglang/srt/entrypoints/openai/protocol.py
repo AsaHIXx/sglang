@@ -270,6 +270,14 @@ class UsageInfo(BaseModel):
     reasoning_tokens: Optional[int] = 0
     # The OpenAI location of reasoning_tokens; always set, so 0 means no reasoning.
     completion_tokens_details: Optional[CompletionTokensDetails] = None
+    tpf: Optional[float] = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.tpf is None:
+            data.pop("tpf", None)
+        return data
 
 
 class StreamOptions(BaseModel):

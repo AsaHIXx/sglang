@@ -30,6 +30,9 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.managers.scheduler_components.metrics_reporter import (
+    SchedulerMetricsReporter,
+)
 from sglang.srt.managers.scheduler_components.output_streamer import (
     SchedulerOutputStreamer,
 )
@@ -37,6 +40,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
 )
+from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.decode_tracking import settle_decode_tracking
@@ -692,6 +696,57 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
 
 class TestEmitDecodeOutput(CustomTestCase):
     """emit_decode_output sends a queued spec result ahead of its retire."""
+
+    def test_dynamic_verify_counts_each_proposal_once(self):
+        retire = _DecodeRetire(self)
+        processor = retire.processor
+        reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
+        reporter.reset_metrics()
+        processor.metrics_reporter.update_spec_metrics.side_effect = (
+            reporter.update_spec_metrics
+        )
+        primary = _make_running_req("primary", terminate_after=None)
+        second = _make_running_req("second", terminate_after=None)
+        primary.sampling_params.max_new_tokens = 19
+        second.sampling_params.max_new_tokens = 8
+
+        # LLaDA3 switches B16 -> B8 -> B16 as a second request joins
+        # and finishes. Only B8 emits early, and its retire must not double count.
+        for width, reqs, lengths in (
+            (16, [primary], [4]),
+            (8, [primary, second], [8, 8]),
+            (16, [primary], [7]),
+        ):
+            batch = _FakeBatch(reqs)
+            result = _make_result(width, lengths, [101] * (len(reqs) * width))
+            result.num_proposed_drafts_per_req = width - 1
+            if width == 8:
+                processor.emit_decode_output(result, batch)
+            processor.process_batch_result_decode(batch, result)
+
+        self.assertEqual(reporter.spec_num_proposed_drafts, 44)
+        self.assertEqual(reporter._spec_accept_rate(), 23 / 44)
+        for req, output, row, proposals, accepted in (
+            (second, retire.outputs[1], 1, 7, 7),
+            (primary, retire.outputs[2], 0, 37, 16),
+        ):
+            stats = {}
+            TokenizerManager._calculate_spec_decoding_metrics(
+                None, stats, output, row, output.request_stats[row]
+            )
+            rust = processor.output_streamer.get_request_stats(req, len(req.output_ids))
+            for frame in (stats, rust):
+                self.assertEqual(frame["spec_num_proposed_drafts"], proposals)
+                self.assertEqual(frame["spec_accept_rate"], accepted / proposals)
+                self.assertEqual(
+                    frame["spec_accept_length"],
+                    len(req.output_ids) / req.spec_verify_ct,
+                )
+
+        reporter.reset_metrics()
+        reporter.update_spec_metrics(2, num_correct_drafts=6, num_accept_tokens=8)
+        with get_context().override_server_args(speculative_num_draft_tokens=16):
+            self.assertEqual(reporter._spec_accept_rate(), 6 / 30)
 
     def test_only_ongoing_offload_can_be_deferred(self):
         for emit in (False, True):

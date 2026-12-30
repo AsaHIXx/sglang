@@ -505,6 +505,59 @@ class KimiDeltaAttention(nn.Module):
             and method.quant_config.scale_fmt == "ue8m0",
         )
 
+    def _llada3_output_projection(self, x: torch.Tensor) -> torch.Tensor:
+        # Only called from the two sampled, single-request KDA graph paths.
+        layer = self.o_proj
+        if (
+            self.hidden_size != 2560
+            or self.shard_tp_size != 4
+            or self.tp_size != 4
+            or type(layer) is not RowParallelLinear
+        ):
+            return layer(x)[0]
+
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.runtime_context import get_exec, get_forward, get_spec
+
+        # A row-parallel layer may own a reduction even with reduce_results=False.
+        if not (
+            get_spec().llada3_adaptive_verify
+            and get_spec().llada3_sharded_vocab
+            and not get_forward().sp_active
+            and get_exec().kernel.bf16_gemm_backend == "auto"
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not is_batch_invariant_mode_enabled()
+            and layer.input_is_parallel
+            and not layer.reduce_results
+            and not layer.use_decode_attn_tp
+            and not layer.use_dp_attention_reduce
+            and layer.parallel_group == "attn_tp"
+            and layer.tp_group is not None
+            and layer.bias is None
+            and type(layer.quant_method) is UnquantizedLinearMethod
+            and getattr(layer.quant_method.apply, "__func__", None)
+            is UnquantizedLinearMethod.apply
+            and getattr(layer.forward, "__func__", None) is RowParallelLinear.forward
+            and not layer._forward_pre_hooks
+            and not layer._forward_hooks
+            and not nn.modules.module._global_forward_pre_hooks
+            and not nn.modules.module._global_forward_hooks
+        ):
+            return layer(x)[0]
+
+        from sglang.kernels.ops.gemm.llada3_kda import try_air_kda_linear
+        from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+            use_symmetric_memory,
+        )
+        from sglang.srt.layers.dp_attention import is_allocation_symmetric
+
+        with use_symmetric_memory(
+            get_parallel().tp_group, disabled=not is_allocation_symmetric()
+        ):
+            result = try_air_kda_linear(x, layer.weight)
+        return result if result is not None else layer(x)[0]
+
     def _can_fuse_output_quant(
         self,
         forward_batch: ForwardBatch,
@@ -614,6 +667,44 @@ class KimiDeltaAttention(nn.Module):
             forget_gate = forget_gate.unsqueeze(0)
         beta = beta.unsqueeze(0)
 
+        if (
+            getattr(forward_batch, "is_llada3_preview", False)
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            from sglang.kernels.ops.attention.llada3_bidir_kda import (
+                can_merge_gated,
+            )
+            from sglang.srt.model_executor.runner_utils.capture_mode import (
+                get_capture_attention_variant,
+            )
+            from sglang.srt.models.bailing_llada3 import supports_batched_attention
+
+            gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
+            bs = forward_batch.batch_size
+            if (
+                get_capture_attention_variant() == "llada3_sample_preview"
+                and can_merge_gated(self.o_norm, gate, batch_size=bs)
+                and (
+                    (bs == 1 and forward_batch.extend_seq_lens_cpu == [16])
+                    or (
+                        bs > 1
+                        and forward_batch.extend_seq_lens_cpu == [8] * bs
+                        and supports_batched_attention(self.hidden_size, gate.shape[1])
+                    )
+                )
+            ):
+                out = self.attn(
+                    forward_batch,
+                    mixed_qkv=mixed_qkv,
+                    a=forget_gate,
+                    b=beta,
+                    llada3_output_gate=(gate, self.o_norm.weight, self.o_norm.eps),
+                )
+                x = out.squeeze(0).flatten(-2)
+                if bs == 1:
+                    return self._llada3_output_projection(x)
+                return self.o_proj(x)[0]
+
         core_attn_out = self.attn(
             forward_batch,
             mixed_qkv=mixed_qkv,
@@ -632,6 +723,46 @@ class KimiDeltaAttention(nn.Module):
                 self.o_norm.eps,
             )
         else:
+            gated = None
+            if (
+                hasattr(self.attn, "llada3_params")
+                and forward_batch.forward_mode.is_target_verify()
+                and not getattr(forward_batch, "is_llada3_preview", False)
+            ):
+                from sglang.kernels.ops.attention.llada3_bidir_kda import (
+                    try_air_verify_gate,
+                )
+                from sglang.srt.model_executor.runner_utils.capture_mode import (
+                    get_capture_attention_variant,
+                )
+                from sglang.srt.models.bailing_llada3 import (
+                    supports_batched_attention,
+                )
+                from sglang.srt.runtime_context import get_spec
+
+                bs = forward_batch.batch_size
+                if get_capture_attention_variant() == "llada3_sample_verify" and (
+                    (
+                        bs == 1
+                        and self.hidden_size == 2560
+                        and self.shard_tp_size == self.tp_size
+                        and get_spec().llada3_adaptive_verify
+                    )
+                    or (
+                        bs > 1
+                        and supports_batched_attention(
+                            self.hidden_size, norm_gate.shape[1]
+                        )
+                    )
+                ):
+                    gated = try_air_verify_gate(
+                        core_attn_out, norm_gate, self.o_norm, batch_size=bs
+                    )
+            if gated is not None:
+                x = gated.squeeze(0).flatten(-2)
+                if bs == 1:
+                    return self._llada3_output_projection(x)
+                return self.o_proj(x)[0]
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
             core_attn_out = core_attn_out.squeeze(0).flatten(-2)  # 1 n h d -> n (h d)
 

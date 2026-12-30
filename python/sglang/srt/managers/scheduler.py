@@ -1424,6 +1424,11 @@ class Scheduler(
         if self.draft_worker is not None:
             runners += self.draft_worker.cuda_graph_runners()
         released = release_graph_runners(runners=runners)
+        # Some speculative workers also capture local graphs outside the
+        # target and draft runners. Release them after the runner sync.
+        release_aux = getattr(self.draft_worker, "release_auxiliary_cuda_graphs", None)
+        if release_aux is not None:
+            release_aux()
         if released and get_parallel().tp_rank == 0:
             logger.info(f"Released the captured graphs of {released} graph runners")
 
@@ -4086,6 +4091,10 @@ class Scheduler(
                 filler_seed=recv_req.filler_seed,
             )
             req.tokenizer = self.tokenizer
+            if getattr(recv_req, "llada3_image", None) is not None:
+                from sglang.srt.models.llada3_image import LLaDA3Image
+
+                req.llada3_image = LLaDA3Image.from_packet(recv_req.llada3_image)
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -4219,7 +4228,15 @@ class Scheduler(
             isinstance(self.spec_algorithm, SpeculativeAlgorithm)
             and self.spec_algorithm.uses_block_verify()
         ):
-            if self.spec_algorithm.is_dfly():
+            if self.spec_algorithm is SpeculativeAlgorithm.LLADA3:
+                from sglang.srt.speculative.llada3_sampling import (
+                    validate_llada3_request,
+                )
+
+                if error_msg := validate_llada3_request(req):
+                    self._reject_bad_request(req, error_msg)
+                    return
+            elif self.spec_algorithm.is_dfly():
                 error_msg = validate_dfly_request(
                     req,
                     targets_hy4_flash=dfly_targets_hy4_flash(
@@ -6820,21 +6837,16 @@ class Scheduler(
                     if new_seq_lens is not None and new_seq_lens is not batch.seq_lens:
                         batch.seq_lens = new_seq_lens
                         if batch.seq_lens_cpu is not None:
-                            batch.seq_lens_cpu = new_seq_lens.to("cpu")
+                            host_lens = batch_result.new_seq_lens_cpu
+                            batch.seq_lens_cpu = (
+                                host_lens
+                                if host_lens is not None
+                                else new_seq_lens.to("cpu")
+                            )
                             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
                     batch.input_ids = None  # rebuilt next iter from draft_token
                     self.update_cache_from_scheduler(batch, batch_result)
-                    # Only the last PP rank owns real results requiring D2H; other ranks
-                    # consume device tensors rebuilt from the output ring.
-                    batch_result.copy_done = self.device_module.Event()
-                    if (
-                        batch_result.has_sampled_token_ids
-                        and get_parallel().pp_size == 1
-                    ):
-                        batch_result.copy_to_cpu(
-                            return_logprob=batch.return_logprob,
-                            return_hidden_states=batch.return_hidden_states,
-                        )
+                    self._copy_sync_spec_output(batch, batch_result)
             else:
                 kwargs = (
                     {"pp_proxy_tensors": pp_proxy_tensors}
@@ -6949,6 +6961,44 @@ class Scheduler(
 
         ret.forward_launch = launch
         return ret
+
+    def _copy_sync_spec_output(
+        self, batch: ScheduleBatch, result: GenerationBatchResult
+    ) -> None:
+        # Other PP ranks consume device tensors rebuilt from the output ring.
+        done = self.device_module.Event()
+        if not result.has_sampled_token_ids or get_parallel().pp_size != 1:
+            result.copy_done = done
+            return
+
+        early_draft = (
+            self.spec_algorithm is SpeculativeAlgorithm.LLADA3
+            and self.model_worker.has_prepared_draft
+            and not batch.has_grammar
+        )
+        if (
+            early_draft
+            and not batch.return_logprob
+            and not batch.return_hidden_states
+            and result.has_host_only_spec_output()
+        ):
+            # Verify already waited for the packed CPU row. Resolve it before
+            # attaching the KV fence so the same-stream Preview can queue
+            # behind the commit without a second host synchronization.
+            self.batch_result_processor.resolve_output_ids(result, batch)
+            result.copy_done = done
+            done.record()
+        else:
+            result.copy_done = done
+            result.copy_to_cpu(
+                return_logprob=batch.return_logprob,
+                return_hidden_states=batch.return_hidden_states,
+            )
+            if early_draft:
+                self.batch_result_processor.resolve_output_ids(result, batch)
+        if early_draft:
+            # Result retirement waits for the commit, never for Preview.
+            self.model_worker.launch_early_draft()
 
     def _maybe_report_active_ranks(self) -> None:
         if not (self.attn_dp_enabled and get_exec().moe.elastic_ep_backend is not None):

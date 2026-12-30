@@ -1411,6 +1411,101 @@ class KDAAttnBackend(MambaAttnBackendBase):
             [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
         )
 
+    def _forward_llada3_preview(
+        self,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        output_gate=None,
+    ) -> torch.Tensor:
+        """Read the resolved causal prefix without advancing or tracking it."""
+        from sglang.kernels.ops.attention.llada3_bidir_kda import (
+            bidir_conv4,
+            llada3_bidir_kda_preview,
+            try_fused_bidir_preview,
+        )
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        if not hasattr(layer, "llada3_params") or layer.bias is not None:
+            raise ValueError(
+                "LLaDA3 preview requires trained, bias-free bidirectional KDA"
+            )
+        bs = forward_batch.batch_size
+        if not bs:
+            return mixed_qkv.new_empty((1, 0, layer.num_v_heads, layer.head_v_dim))
+        lengths = forward_batch.extend_seq_lens_cpu
+        if (
+            not lengths
+            or len(lengths) != bs
+            or lengths[0] <= 0
+            or any(n != lengths[0] for n in lengths)
+        ):
+            raise ValueError("LLaDA3 KDA preview requires uniform block widths")
+        width = lengths[0]
+        logical = bs * width
+        physical = mixed_qkv.shape[0]
+        if logical > physical:
+            raise ValueError("LLaDA3 preview has fewer QKV rows than its block lengths")
+        mixed_qkv, a, b = _trim_kda_token_padding(mixed_qkv, a, b, logical)
+        cache = self.state_layer_cache(layer.layer_id)
+        slots = self.forward_metadata.mamba_cache_indices[:bs]
+        self_spec = (
+            getattr(forward_batch, "spec_algorithm", None)
+            is SpeculativeAlgorithm.LLADA3
+            and forward_batch.forward_mode.is_target_verify()
+        )
+        inputs = (
+            mixed_qkv.view(bs, width, -1),
+            cache.conv[0],
+            slots,
+            layer.conv_weights,
+            layer.llada3_params.qkv_conv1d_right.weight.squeeze(1),
+        )
+        if (
+            self_spec
+            and ((bs == 1 and width == 16) or (2 <= bs <= 32 and width == 8))
+            and logical == physical
+            and layer.num_q_heads == layer.num_k_heads == layer.num_v_heads
+            and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128
+        ):
+            result = try_fused_bidir_preview(
+                *inputs,
+                a,
+                b,
+                cache.temporal,
+                layer.A_log,
+                layer.dt_bias,
+                layer.lower_bound,
+                output_gate=output_gate,
+            )
+            if result is not None:
+                # Restore the flattened token layout expected by KimiDeltaAttention.
+                return result.view(1, logical, layer.num_v_heads, layer.head_v_dim)
+
+        packed = bidir_conv4(*inputs)
+        q, k, v = packed.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
+        result = llada3_bidir_kda_preview(
+            q.unflatten(-1, (layer.num_q_heads, layer.head_q_dim)),
+            k.unflatten(-1, (layer.num_k_heads, layer.head_k_dim)),
+            v.unflatten(-1, (layer.num_v_heads, layer.head_v_dim)),
+            a,
+            b,
+            cache.temporal,
+            slots,
+            layer.A_log,
+            layer.dt_bias,
+            layer.lower_bound,
+            self_spec=self_spec,
+            output_gate=output_gate,
+        )
+        return _restore_kda_token_padding(
+            result.view(1, logical, layer.num_v_heads, layer.head_v_dim),
+            logical,
+            physical,
+        )
+
     def forward_extend(
         self,
         layer: RadixLinearAttention,
@@ -1420,6 +1515,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
         b: torch.Tensor,
         **kwargs,
     ):
+        if getattr(forward_batch, "is_llada3_preview", False):
+            return self._forward_llada3_preview(
+                layer,
+                forward_batch,
+                mixed_qkv,
+                a,
+                b,
+                kwargs.get("llada3_output_gate"),
+            )
+
         # MTP / speculative-decode verify is a multi-token-per-seq path with
         # per-step state checkpointing + central rollback; handled separately.
         if forward_batch.forward_mode.is_target_verify():
@@ -1732,6 +1837,46 @@ class KDAAttnBackend(MambaAttnBackendBase):
         if ragged_layout is None:
             batch_size = seq_len // draft_token_num
             conv_state_indices = cache_indices[:batch_size]
+            if (
+                hasattr(layer, "llada3_params")
+                and batch_size == 1
+                and draft_token_num in (4, 8, 16)
+                and not replayssm_on
+                and retrieve_next_token is None
+                and retrieve_next_sibling is None
+                and retrieve_parent_token is None
+                and layer.bias is None
+                and layer.num_q_heads == layer.num_k_heads == layer.num_v_heads
+                and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128
+                and isinstance(self.kernel_dispatcher.verify_kernel, TritonKDAKernel)
+                and get_platform().is_sm90
+            ):
+                from sglang.srt.model_executor.runner_utils.capture_mode import (
+                    get_capture_attention_variant,
+                )
+
+                if get_capture_attention_variant() == "llada3_sample_verify":
+                    from sglang.kernels.ops.attention.llada3_kda_verify import (
+                        try_llada3_kda_verify,
+                    )
+
+                    result = try_llada3_kda_verify(
+                        mixed=mixed_qkv,
+                        weight=layer.conv_weights,
+                        history=conv_states,
+                        forget=a,
+                        beta=b,
+                        alog=layer.A_log,
+                        dt=layer.dt_bias,
+                        slots=conv_state_indices,
+                        state=ssm_states,
+                        scratch_ids=intermediate_state_indices[:1],
+                        windows=intermediate_conv_window_cache,
+                        checkpoints=intermediate_state_cache,
+                        lower=layer.lower_bound,
+                    )
+                    if result is not None:
+                        return result
             # Fused chain-verify fast path: one kernel replaces the transpose-copy +
             # conv1d + transpose-copy + recurrence sequence. Chain (topk==1) only --
             # retrieve_* are None there; the tree path and any unsupported shape keep

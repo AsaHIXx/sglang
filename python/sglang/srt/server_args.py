@@ -855,6 +855,10 @@ def prepare_server_args(argv: list[str]) -> ServerArgs:
     )
 
     raw_args = parser.parse_args(argv)
+    if not (raw_args.speculative_algorithm or raw_args.dllm_algorithm):
+        from sglang.srt.configs.llada3_vl import apply_packed_air_defaults
+
+        raw_args = apply_packed_air_defaults(parser, argv, raw_args)
     raw_args._radix_eviction_policy_explicitly_set = (
         radix_eviction_policy_explicitly_set
     )

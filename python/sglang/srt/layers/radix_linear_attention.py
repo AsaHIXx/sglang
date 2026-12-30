@@ -92,6 +92,8 @@ class RadixLinearAttention(nn.Module):
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
+        *,
+        llada3_output_gate=None,
     ) -> torch.Tensor:
         is_extend = forward_batch.forward_mode.is_extend()
         if (
@@ -148,6 +150,15 @@ class RadixLinearAttention(nn.Module):
             )
             return output
 
+        if llada3_output_gate is not None:
+            return get_attn_backend().forward(
+                layer=self,
+                forward_batch=forward_batch,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                llada3_output_gate=llada3_output_gate,
+            )
         return get_attn_backend().forward(
             layer=self,
             forward_batch=forward_batch,

@@ -182,6 +182,7 @@ class SchedulerOutputStreamer:
         image_tokens, audio_tokens, video_tokens = req.get_mm_token_counts()
         return RequestOutputStats(
             prompt_tokens=len(req.origin_input_ids),
+            dllm_decode_forward_count=req.dllm_decode_forward_count,
             cached_tokens=req.cached_tokens,
             cached_tokens_details=self.get_cached_tokens_details(req),
             retraction_count=req.retraction_count,
@@ -190,6 +191,9 @@ class SchedulerOutputStreamer:
             video_tokens=video_tokens,
             spec_target_only_ct=(
                 0 if self.spec_algorithm.is_none() else req.spec_target_only_ct
+            ),
+            spec_num_proposed_drafts=(
+                None if self.spec_algorithm.is_none() else req.spec_num_proposed_drafts
             ),
             # Embedding outputs carry no time stats. Generation time stats
             # are recorded for every request, so the finished row reports
@@ -219,6 +223,13 @@ class SchedulerOutputStreamer:
         the frontend reports them only on the terminal one."""
         stats: Dict[str, Any] = {"num_retractions": req.retraction_count}
         stats.update(req.time_stats.to_output_time_stats().to_meta_info())
+        if req.dllm_decode_forward_count:
+            stats["dllm_decode_forward_count"] = req.dllm_decode_forward_count
+        elif (
+            self.spec_algorithm is SpeculativeAlgorithm.LLADA3
+            and get_observability().enable_dllm_tpf
+        ):
+            stats["dllm_decode_forward_count"] = 2 * req.spec_verify_ct
         if not self.spec_algorithm.is_none():
             populate_spec_info(
                 stats,
@@ -227,6 +238,7 @@ class SchedulerOutputStreamer:
                 verify_ct=req.spec_verify_ct,
                 target_only_ct=req.spec_target_only_ct,
                 num_correct_drafts=req.spec_num_correct_drafts,
+                num_proposed_drafts=req.spec_num_proposed_drafts,
                 num_cap_tokens=req.spec_num_cap_tokens,
                 num_block_accept_tokens=req.spec_num_block_accept_tokens,
                 correct_drafts_histogram=req.spec_correct_drafts_histogram,
@@ -690,7 +702,7 @@ class _GenerationStreamAccumulator:
                 else len(output_ids_) - forced_tokens
             )
 
-            if req.take_request_stats_due():
+            if req.take_request_stats_due() or req.dllm_decode_forward_count:
                 self.request_stats.append(self.build_request_stats(req))
                 self.has_request_stats = True
             else:

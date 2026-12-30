@@ -1900,13 +1900,25 @@ class OpenAIServingChat(OpenAIServingBase):
         """Whether sampled output token ids should be returned via sglext."""
         return request.return_output_ids_in_sglext or get_serving().return_output_ids
 
-    def _continuous_usage_cached_details(
-        self, content: dict[str, Any]
-    ) -> PromptTokensDetails | None:
-        if not get_serving().enable_cache_report:
-            return None
-        return PromptTokensDetails(
-            cached_tokens=content["meta_info"].get("cached_tokens", 0)
+    def _continuous_usage(
+        self,
+        content: dict[str, Any],
+        *,
+        prompt_tokens: int,
+        completion_tokens: int,
+        reasoning_tokens: int,
+    ) -> UsageInfo:
+        meta = content["meta_info"]
+        return UsageProcessor.calculate_token_usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            reasoning_tokens=reasoning_tokens,
+            dllm_decode_forward_count=meta.get("dllm_decode_forward_count", 0),
+            cached_tokens=(
+                PromptTokensDetails(cached_tokens=meta.get("cached_tokens", 0))
+                if get_serving().enable_cache_report
+                else None
+            ),
         )
 
     def _uncounted_prompt_tokens(self) -> int:
@@ -2017,11 +2029,11 @@ class OpenAIServingChat(OpenAIServingBase):
         if encoding_output is not None:
             usage = None
             if continuous_usage_stats:
-                usage = UsageProcessor.calculate_token_usage(
+                usage = self._continuous_usage(
+                    content,
                     prompt_tokens=self._reported_prompt_tokens(content["meta_info"]),
                     reasoning_tokens=content["meta_info"].get("reasoning_tokens", 0),
                     completion_tokens=content["meta_info"].get("completion_tokens", 0),
-                    cached_tokens=self._continuous_usage_cached_details(content),
                 ).model_dump()
             for chunk in encoding_output.stream_chat_chunks(
                 content=content,
@@ -2064,11 +2076,11 @@ class OpenAIServingChat(OpenAIServingBase):
             if reasoning_text:
                 usage = None
                 if continuous_usage_stats:
-                    usage = UsageProcessor.calculate_token_usage(
+                    usage = self._continuous_usage(
+                        content,
                         prompt_tokens=prompt_tokens.get(index, 0),
                         reasoning_tokens=reasoning_tokens.get(index, 0),
                         completion_tokens=completion_tokens.get(index, 0),
-                        cached_tokens=self._continuous_usage_cached_details(content),
                     ).model_dump()
 
                 yield build_sse_content(
@@ -2114,13 +2126,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 if inline_content:
                     usage = None
                     if continuous_usage_stats:
-                        usage = UsageProcessor.calculate_token_usage(
+                        usage = self._continuous_usage(
+                            content,
                             prompt_tokens=prompt_tokens.get(index, 0),
                             reasoning_tokens=reasoning_tokens.get(index, 0),
                             completion_tokens=completion_tokens.get(index, 0),
-                            cached_tokens=self._continuous_usage_cached_details(
-                                content
-                            ),
                         ).model_dump()
 
                     yield build_sse_content(
@@ -2181,11 +2191,11 @@ class OpenAIServingChat(OpenAIServingBase):
             if delta:
                 usage = None
                 if continuous_usage_stats:
-                    usage = UsageProcessor.calculate_token_usage(
+                    usage = self._continuous_usage(
+                        content,
                         prompt_tokens=prompt_tokens.get(index, 0),
                         reasoning_tokens=reasoning_tokens.get(index, 0),
                         completion_tokens=completion_tokens.get(index, 0),
-                        cached_tokens=self._continuous_usage_cached_details(content),
                     ).model_dump()
 
                 yield build_sse_content(
@@ -2213,11 +2223,11 @@ class OpenAIServingChat(OpenAIServingBase):
         ):
             usage = None
             if continuous_usage_stats:
-                usage = UsageProcessor.calculate_token_usage(
+                usage = self._continuous_usage(
+                    content,
                     prompt_tokens=prompt_tokens.get(index, 0),
                     reasoning_tokens=reasoning_tokens.get(index, 0),
                     completion_tokens=completion_tokens.get(index, 0),
-                    cached_tokens=self._continuous_usage_cached_details(content),
                 ).model_dump()
 
             yield build_sse_content(
@@ -2463,6 +2473,14 @@ class OpenAIServingChat(OpenAIServingBase):
             None,
         )
         if media_type is None:
+            return None
+        if getattr(self.tokenizer_manager, "disable_llada3_vision", False):
+            return "Only text inputs are supported with --disable-llada3-vision"
+        if getattr(self.tokenizer_manager, "llada3_vision", None) is not None:
+            # The tokenizer worker handles a single image using the release
+            # template while the language model remains a text architecture.
+            if media_type != "image_url":
+                return "LLaDA3 Air chat only supports image_url media"
             return None
 
         return (
@@ -3746,10 +3764,16 @@ class OpenAIServingChat(OpenAIServingBase):
                 if msg_dict.get("content") is None:
                     msg_dict["content"] = ""
 
-                # Process content based on detected template format
+                content_format = template_content_format
+                vision = getattr(self.tokenizer_manager, "llada3_vision", None)
+                if vision is not None:
+                    content_format = vision.content_format(
+                        msg_dict, request, content_format
+                    )
+
                 processed_msg = process_content_for_template_format(
                     msg_dict,
-                    template_content_format,
+                    content_format,
                     image_data,
                     video_data,
                     audio_data,
@@ -4142,6 +4166,7 @@ class OpenAIServingChat(OpenAIServingBase):
         prompt_tokens = {}
         reasoning_tokens = {}
         completion_tokens = {}
+        decode_forward_counts = {}
         cached_tokens = {}
         hidden_states = {}
         routed_experts = {}
@@ -4233,6 +4258,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 completion_tokens[index] = content["meta_info"].get(
                     "completion_tokens", 0
                 )
+                # Counts are cumulative per choice, including intermediate frames.
+                if "dllm_decode_forward_count" in content["meta_info"]:
+                    decode_forward_counts[index] = content["meta_info"][
+                        "dllm_decode_forward_count"
+                    ]
                 reasoning_tokens[index] = content["meta_info"].get(
                     "reasoning_tokens", 0
                 )
@@ -4525,6 +4555,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     reasoning_tokens,
                     completion_tokens,
                     cached_tokens=cached_tokens,
+                    dllm_decode_forward_count=sum(decode_forward_counts.values()),
                     n_choices=request.n,
                     enable_cache_report=kimi_messages
                     or get_serving().enable_cache_report,
@@ -5643,11 +5674,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     prompt_tokens = self._reported_prompt_tokens(content["meta_info"])
                     completion_tokens = content["meta_info"].get("completion_tokens", 0)
                     reasoning_tokens = content["meta_info"].get("reasoning_tokens", 0)
-                    chunk.usage = UsageProcessor.calculate_token_usage(
+                    chunk.usage = self._continuous_usage(
+                        content,
                         prompt_tokens=prompt_tokens,
                         completion_tokens=completion_tokens,
                         reasoning_tokens=reasoning_tokens,
-                        cached_tokens=self._continuous_usage_cached_details(content),
                     )
 
                 yield f"data: {chunk.model_dump_json(context=wire.serialization_context)}\n\n"
@@ -5726,13 +5757,11 @@ class OpenAIServingChat(OpenAIServingBase):
                         reasoning_tokens = content["meta_info"].get(
                             "reasoning_tokens", 0
                         )
-                        chunk.usage = UsageProcessor.calculate_token_usage(
+                        chunk.usage = self._continuous_usage(
+                            content,
                             prompt_tokens=prompt_tokens,
                             completion_tokens=completion_tokens,
                             reasoning_tokens=reasoning_tokens,
-                            cached_tokens=self._continuous_usage_cached_details(
-                                content
-                            ),
                         )
 
                     yield f"data: {chunk.model_dump_json(context=wire.serialization_context)}\n\n"

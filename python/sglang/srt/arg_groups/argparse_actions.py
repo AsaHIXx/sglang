@@ -5,6 +5,28 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+class OptionalBooleanAction(argparse._StoreAction):
+    """Allow bare CLI switches and explicit true/false from ConfigArgumentMerger."""
+
+    def __init__(self, option_strings, dest, **kwargs):
+        (flag,) = option_strings
+        super().__init__(
+            [flag, "--no-" + flag[2:]],
+            dest,
+            nargs="?",
+            const="true",
+            type=str.lower,
+            choices=("true", "false"),
+            **kwargs,
+        )
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        enabled = values == "true"
+        if option_string.startswith("--no-"):
+            enabled = not enabled
+        setattr(namespace, self.dest, enabled)
+
+
 class LoRAPathAction(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         lora_paths = []

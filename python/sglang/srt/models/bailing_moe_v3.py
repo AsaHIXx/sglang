@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import logging
 from functools import partial
+from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 import torch
@@ -21,6 +22,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     is_fp8_fnuz,
 )
 from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
+from sglang.srt.configs.llada3 import is_llada3
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
@@ -45,14 +47,19 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_topk
+from sglang.srt.layers.moe.topk import (
+    StandardTopKOutput,
+    TopK,
+    capture_routed_experts_if_allowed,
+    is_routed_scaling_factor_fused_in_topk,
+)
 from sglang.srt.layers.moe.utils import (
     current_shared_experts,
     get_num_fused_shared_experts,
@@ -93,8 +100,16 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
-from sglang.srt.model_loader.weight_utils import (
-    default_weight_loader,
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    get_capture_attention_variant,
+)
+from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.bailing_llada3 import (
+    LLaDA3LogitsProcessor,
+    SoldiffOrderPrior,
+    batch_moe_mode,
+    use_expert_projection,
+    validate_llada3_projections,
 )
 from sglang.srt.models.bailing_moe_common import (
     init_bailing_attention,
@@ -104,7 +119,10 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.kimi_linear import KimiDeltaAttention
 from sglang.srt.runtime_context import (
     get_exec,
+    get_lora,
     get_parallel,
+    get_schedule,
+    get_spec,
     get_stream,
 )
 from sglang.srt.utils import (
@@ -223,6 +241,16 @@ class DsV3MLA(DeepseekV2AttentionMLA):
         self.gated_attention_proj_granularity_type = getattr(
             config, "gated_attention_proj_granularity_type", None
         )
+        self.llada3_mla = is_llada3(config) and quant_config is None
+        self.llada3_terminal = (
+            self.llada3_mla
+            and layer_id == config.num_hidden_layers - 1
+            and get_spec().speculative_algorithm == "LLADA3"
+            and get_spec().llada3_correction_head is not None
+            # Elided prefix rows cannot supply per-token FFN routing statistics.
+            and get_exec().moe.expert_distribution_recorder_mode is None
+            and not get_exec().features.enable_return_routed_experts
+        )
         self.quantize_output_gate = quantize_output_gate
         self.output_gate_tp_rank = (
             get_parallel().attn_tp_rank if quantize_output_gate else 0
@@ -274,6 +302,53 @@ class DsV3MLA(DeepseekV2AttentionMLA):
                 is_neox_style=not getattr(config, "rope_interleave", True),
             )
 
+    def apply_mha_rope(self, positions, q_pe, k_pe, forward_batch):
+        rotary = getattr(forward_batch, "llada3_image_rotary", None)
+        if rotary is None:
+            return super().apply_mha_rope(positions, q_pe, k_pe, forward_batch)
+        from sglang.srt.models.llada3_image import apply_image_rope
+
+        neox = self.rotary_emb.is_neox_style
+        return (
+            apply_image_rope(q_pe, rotary, neox=neox),
+            apply_image_rope(k_pe, rotary, neox=neox),
+        )
+
+    def prepare_mla_qkv(self, positions, q, q_pe, k, k_pe, forward_batch):
+        if getattr(forward_batch, "llada3_image_rotary", None) is not None:
+            q_pe, k_pe = self.apply_mha_rope(positions, q_pe, k_pe, forward_batch)
+            return q, q_pe, k, k_pe
+        # The FA3 path reads the latent and positional parts separately.
+        # Fuse only in the sampled LLaDA3 graph with a plain BF16 MLA store.
+        if (
+            self.llada3_mla
+            and self.save_kv_cache
+            and not self._kv_cache_saved_early
+            and self.current_attention_backend == "fa3"
+            and get_capture_attention_variant()
+            in ("llada3_sample_preview", "llada3_sample_verify")
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            from sglang.srt.models.bailing_llada3 import try_store_mla
+
+            if try_store_mla(self, positions, q_pe, k, k_pe, forward_batch):
+                self._kv_cache_saved_early = True
+                return q, q_pe, k, k_pe
+        return super().prepare_mla_qkv(positions, q, q_pe, k, k_pe, forward_batch)
+
+    def try_project_gated_mla(self, value, gate, batch):
+        if not (
+            self.llada3_mla
+            and self.gated_attention_proj_granularity_type == "head_wise"
+            and batch.batch_size == 1
+            and get_capture_attention_variant()
+            in ("llada3_sample_preview", "llada3_sample_verify")
+        ):
+            return None
+        from sglang.kernels.ops.attention.llada3_mla import try_expand_gate
+
+        return try_expand_gate(value, self.w_vc, gate)
+
     def _fuse_rope_for_trtllm_mla(self, forward_batch: ForwardBatch) -> bool:
         # The fused backend only knows linear positions, not media axes or cache origin.
         if isinstance(self.rotary_emb, BailingMRotaryEmbedding):
@@ -299,6 +374,15 @@ class DsV3MLA(DeepseekV2AttentionMLA):
             gate = self._forward_gated(hidden_states)
             s = (s[0], s[1], s[2], s[3] + (gate,))
         return self.forward_core(s)
+
+    def forward_normal_one_shot_core(self, q, k, v, forward_batch, gate=None):
+        if self.llada3_terminal and self.current_attention_backend == "fa3":
+            from sglang.srt.models.bailing_llada3 import try_terminal_prefill
+
+            out = try_terminal_prefill(self, q, k, v, forward_batch, gate)
+            if out is not None:
+                return out
+        return super().forward_normal_one_shot_core(q, k, v, forward_batch, gate)
 
     def _forward_gated(self, hidden_states: torch.Tensor):
         if self.g_proj:
@@ -857,6 +941,7 @@ class BailingMoEGate(nn.Module):
         if params_dtype is None:
             params_dtype = torch.get_default_dtype()
         self.params_dtype = params_dtype
+        self.is_llada3 = is_llada3(config)
         self.weight = nn.Parameter(
             torch.empty(
                 (config.num_experts, config.hidden_size),
@@ -872,6 +957,13 @@ class BailingMoEGate(nn.Module):
             self.expert_bias = None
 
     def forward(self, hidden_states):
+        if self.is_llada3 and self.weight.dtype == torch.float64:
+            # Batch-invariant inference replaces mm and mm.out with FP32
+            # accumulators. addmm.out with beta=0 preserves the requested FP64
+            # reduction and ignores the initial contents of the output.
+            out = self.weight.new_empty((hidden_states.shape[0], self.weight.shape[0]))
+            torch.addmm(out, hidden_states.double(), self.weight.T, beta=0, out=out)
+            return out.float()
         if (
             hidden_states.is_cuda
             and 0 < hidden_states.shape[0] <= ROUTER_GATE_MATVEC_MAX_M
@@ -882,6 +974,11 @@ class BailingMoEGate(nn.Module):
             # path up to M=8 — by ~2.6-3x at the bs=1 verify shape (M=4) —
             # and ties it at M=1; see router_gate_matvec for the numbers.
             return router_gate_matvec(hidden_states, self.weight)
+        if self.is_llada3:
+            # Avoid rounding route scores to BF16 before the expert bias.
+            if hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+                return torch.mm(hidden_states, self.weight.T, out_dtype=torch.float32)
+            return F.linear(hidden_states.float(), self.weight.float())
         logits = F.linear(hidden_states.to(self.weight.dtype), self.weight, None)
         return logits
 
@@ -977,7 +1074,36 @@ class BailingMoE(nn.Module):
         # bf16 here perturbs routing enough to cause output variance, so the
         # gate dtype follows the checkpoint config; absent means fp32.
         router_dtype = getattr(config, "router_dtype", None)
-        if router_dtype is None or router_dtype == "fp32":
+        self.llada3_br16 = False
+        self.llada3_fp64_router = False
+        self.llada3_batch_moe = None
+        if is_llada3(config):
+            spec = get_spec()
+            self.llada3_br16 = spec.llada3_draft_expert_capacity == 16
+            self.llada3_air_fused_draft = spec.llada3_air_fused_draft
+            self.llada3_batch_moe = batch_moe_mode(
+                spec, get_exec(), get_parallel(), get_schedule().max_running_requests
+            )
+            self.router_dtype = (
+                torch.float64
+                if getattr(config, "moe_router_fp64_accumulation", False)
+                else torch.bfloat16
+            )
+            # The worker temporarily shortens the verify width at runtime.
+            self.llada3_fp64_router = (
+                self.router_dtype == torch.float64
+                and spec.speculative_algorithm == "LLADA3"
+                and (
+                    spec.speculative_num_draft_tokens == 16
+                    or self.llada3_batch_moe == "self-spec"
+                    or (
+                        spec.speculative_num_draft_tokens == 8
+                        and spec.llada3_correction_head is not None
+                        and self.tp_size == 2
+                    )
+                )
+            )
+        elif router_dtype is None or router_dtype == "fp32":
             self.router_dtype = torch.float32
         else:
             self.router_dtype = torch.bfloat16
@@ -1083,6 +1209,13 @@ class BailingMoE(nn.Module):
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
             routing_method_type=self.experts.routing_method_type,
+        )
+
+        self.llada3_short_verify = (
+            is_llada3(config) and self._can_use_llada3_short_verify()
+        )
+        self.llada3_air_route = (
+            self._prepare_air_router() if self.llada3_short_verify else None
         )
 
         # Whether to apply routed_scaling_factor at model layer.
@@ -1542,11 +1675,21 @@ class BailingMoE(nn.Module):
             )
         else:
             shared_output = self._forward_shared_experts(hidden_states)
-            final_hidden_states = self._forward_router_experts(
-                hidden_states, forward_batch
-            )
+            final_hidden_states = None
+            if self.llada3_air_route is not None:
+                final_hidden_states = self._try_air_experts(
+                    hidden_states, forward_batch
+                )
+            if final_hidden_states is None:
+                final_hidden_states = self._forward_router_experts(
+                    hidden_states, forward_batch
+                )
 
         if shared_output is not None:
+            if self.llada3_short_verify and final_hidden_states.ndim == 3:
+                from sglang.kernels.ops.moe.llada3_verify import sum_shared
+
+                return sum_shared(final_hidden_states, shared_output)
             final_hidden_states = final_hidden_states + shared_output
         return final_hidden_states
 
@@ -1587,7 +1730,162 @@ class BailingMoE(nn.Module):
                 self.image_correction_bias,
                 self.audio_correction_bias,
             )
+        if (
+            self.llada3_fp64_router
+            and forward_batch is not None
+            and (
+                forward_batch.is_llada3_preview
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            from sglang.kernels.ops.moe.llada3_fp64_router import (
+                maybe_llada3_fp64_router,
+            )
+
+            logits = maybe_llada3_fp64_router(hidden_states, self.gate.weight)
+            if logits is not None:
+                return logits, None
         return self.gate(hidden_states), None
+
+    def _can_use_llada3_short_verify(self) -> bool:
+        # The projection kernels require split gate/up BF16 weights.
+        from sglang.kernels.jit.utils import is_arch_support_pdl
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+
+        spec = get_spec()
+        return (
+            _is_cuda
+            and (
+                self.llada3_batch_moe is not None
+                or (
+                    spec.speculative_algorithm == "LLADA3"
+                    and spec.llada3_correction_head is not None
+                    and (
+                        (self.tp_size == 2 and spec.speculative_num_draft_tokens == 8)
+                        or (
+                            spec.speculative_num_draft_tokens == 16
+                            and spec.llada3_adaptive_verify
+                        )
+                    )
+                )
+            )
+            and self.quant_config is None
+            and not self.multi_gate
+            and not self._enable_a2a_moe
+            and self.moe_ep_size == 1
+            and self.moe_tp_size == self.tp_size
+            and self.tp_size in (1, 2, 4)
+            and (self.num_experts, self.hidden_size, self.intermediate_size)
+            in ((128, 1536, 512), (512, 2560, 768))
+            and self.top_k == 8
+            and self.num_shared_experts > 0
+            and self.num_fused_shared_experts == 0
+            and self.routed_scaling_factor == 2.5
+            and type(self.experts) is FusedMoE
+            and not self.experts.reduce_results
+            and not self.experts._has_host_backed_weights
+            and type(self.experts.quant_method) is UnquantizedFusedMoEMethod
+            and not self.experts.quant_method.with_bias
+            and self.experts.runner_backend is not None
+            and self.experts.runner_backend.is_triton()
+            and not is_routed_scaling_factor_fused_in_topk(self.topk.topk_config)
+            and not get_exec().moe.enable_fused_moe_sum_all_reduce
+            and not get_exec().moe.enable_eplb
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not get_lora().enable_lora
+            and not get_lora().lora_paths
+            and is_arch_support_pdl()
+            and not is_batch_invariant_mode_enabled()
+        )
+
+    def _prepare_air_router(self):
+        # Resolve once per model initialization, never during CUDA capture.
+        if not (
+            (
+                self.tp_size == 4
+                or (self.tp_size in (1, 2) and self.llada3_batch_moe == "self-spec")
+            )
+            and (
+                get_spec().llada3_air_fused_moe
+                or (self.llada3_air_fused_draft and self.llada3_br16)
+            )
+            and get_spec().llada3_fast == "self-spec"
+            and self.num_shared_experts == 1
+            and self.gate.weight.dtype == torch.bfloat16
+            and self.correction_bias is not None
+            and self.norm_expert_prob
+            and self.score_function in ("sigmoid", None)
+            and (self.num_expert_group, self.topk_group) == (8, 4)
+            and get_exec().moe.expert_distribution_recorder_mode is None
+            and not get_exec().features.enable_return_routed_experts
+        ):
+            return None
+        from sglang.srt.speculative.llada3_head_config import is_air_tvce_head
+
+        if not is_air_tvce_head(get_spec().llada3_correction_head):
+            return None
+        from sglang.kernels.ops.moe.llada3_air_route import prepare_air_router
+
+        return prepare_air_router()
+
+    def _try_air_experts(self, hidden_states, forward_batch):
+        if (
+            forward_batch is None
+            or self.experts._dwdp_bound
+            or self.experts.quant_method.w13_swiglu_interleaved
+            or self.gate._forward_pre_hooks
+            or self.gate._forward_hooks
+            or self.topk._forward_pre_hooks
+            or self.topk._forward_hooks
+        ):
+            return None
+        variant = get_capture_attention_variant()
+        preview = forward_batch.is_llada3_preview
+        bs = forward_batch.batch_size
+        batched = bs != 1
+        if batched:
+            if not (
+                self.llada3_batch_moe == "self-spec"
+                and 2 <= bs <= 32
+                and hidden_states.size(0) == bs * 8
+                and (preview or self.tp_size == 4)
+            ):
+                return None
+        elif self.tp_size != 4:
+            return None
+        if preview:
+            if not self.llada3_br16 or variant != "llada3_sample_preview":
+                return None
+        elif self.llada3_air_fused_draft or variant != "llada3_sample_verify":
+            return None
+
+        from sglang.kernels.ops.moe.llada3_air_route import air_route
+        from sglang.kernels.ops.moe.llada3_verify import short_verify_experts
+        from sglang.srt.layers.moe.moe_runner.triton_utils import moe_align_block_size
+
+        route = air_route(
+            self.llada3_air_route,
+            hidden_states,
+            self.gate.weight,
+            self.correction_bias,
+            preview=preview,
+            batched=batched,
+        )
+        if route is None:
+            return None
+        weights, ids, layout = route
+        return short_verify_experts(
+            hidden_states,
+            self.experts.w13_weight,
+            self.experts.w2_weight,
+            weights,
+            ids,
+            self.expert_swiglu_limit,
+            preview=preview,
+            air_layout=layout,
+            align=moe_align_block_size if batched else None,
+        )
 
     def _forward_router_experts(
         self,
@@ -1597,12 +1895,75 @@ class BailingMoE(nn.Module):
         router_logits, dynamic_expert_bias = self._forward_gate(
             hidden_states, forward_batch
         )
-        topk_output = self.topk(
-            hidden_states,
-            router_logits,
-            dynamic_expert_bias=dynamic_expert_bias,
-        )
+        if (
+            self.llada3_br16
+            and forward_batch is not None
+            and forward_batch.is_llada3_preview
+        ):
+            topk_output = self._llada3_block_topk(router_logits)
+        else:
+            topk_output = self.topk(
+                hidden_states,
+                router_logits,
+                dynamic_expert_bias=dynamic_expert_bias,
+            )
+        if (
+            self.llada3_short_verify
+            and forward_batch is not None
+            and isinstance(topk_output, StandardTopKOutput)
+            and not self.experts._dwdp_bound
+            and not self.experts.quant_method.w13_swiglu_interleaved
+            and use_expert_projection(
+                self,
+                forward_batch,
+                hidden_states.size(0),
+                get_capture_attention_variant(),
+            )
+        ):
+            from sglang.kernels.ops.moe.llada3_verify import short_verify_experts
+            from sglang.srt.layers.moe.moe_runner.triton_utils import (
+                moe_align_block_size,
+            )
+
+            values = short_verify_experts(
+                hidden_states,
+                self.experts.w13_weight,
+                self.experts.w2_weight,
+                topk_output.topk_weights,
+                topk_output.topk_ids,
+                self.expert_swiglu_limit,
+                preview=forward_batch.is_llada3_preview,
+                align=(
+                    moe_align_block_size
+                    if forward_batch.batch_size > 1 or hidden_states.size(0) > 16
+                    else None
+                ),
+                tokenwise=self.llada3_batch_moe in ("ar", "bd"),
+            )
+            if values is not None:
+                # Keep the eight weighted projections separate until the
+                # shared MLP has finished on the other stream.
+                return values
         return self.experts(hidden_states, topk_output)
+
+    def _llada3_block_topk(self, router_logits: torch.Tensor) -> StandardTopKOutput:
+        from sglang.kernels.ops.moe.llada3_br16 import llada3_br16
+
+        # The graph runner publishes the active width during capture. A
+        # 16-row tensor can represent one B16 preview or two separate B8s.
+        weights, ids = llada3_br16(
+            router_logits,
+            self.correction_bias,
+            width=get_spec().speculative_num_draft_tokens,
+        )
+        # This path bypasses TopK.forward. Preserve its diagnostics and honor
+        # the selected runner's ownership of the routed scaling factor.
+        config = self.topk.topk_config
+        capture_routed_experts_if_allowed(config, self.layer_id, ids)
+        get_global_expert_distribution_recorder().on_select_experts(topk_ids=ids)
+        if is_routed_scaling_factor_fused_in_topk(config):
+            weights = weights * self.routed_scaling_factor
+        return StandardTopKOutput(weights, ids, router_logits)
 
     def forward_normal_dual_stream(
         self,
@@ -1611,6 +1972,17 @@ class BailingMoE(nn.Module):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         current_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(current_stream)
+
+        if self.llada3_air_route is not None:
+            with torch.cuda.stream(self.alt_stream):
+                values = self._try_air_experts(hidden_states, forward_batch)
+            if values is not None:
+                # Both projections are read-only. Sum only after the join.
+                # The generic expert fallback may overwrite its input and
+                # must still use the original clone below.
+                shared_output = self._forward_shared_experts(hidden_states)
+                current_stream.wait_stream(self.alt_stream)
+                return values, shared_output
 
         shared_output = self._forward_shared_experts(hidden_states.clone())
 
@@ -1702,6 +2074,28 @@ class BailingKDA(KimiDeltaAttention):
             # so both are opt-in on KimiDeltaAttention.
             shard_on_attn_tp=True,
             v_head_dim=config.v_head_dim,
+        )
+        if is_llada3(config):
+            self._init_llada3_preview(prefix)
+
+    def _init_llada3_preview(self, prefix: str) -> None:
+        # The three right filters see the future taps of the current block.
+        # The current tap is already part of KimiDeltaAttention.qkv_conv1d.
+        channels = self.num_heads * self.head_dim
+        self.qkv_conv1d_right = MergedColumnParallelLinear(
+            input_size=self.conv_size - 1,
+            output_sizes=[channels] * 3,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            prefix=f"{prefix}.qkv_conv1d_right",
+            parallel_group="attn_tp",
+        )
+        weight = self.qkv_conv1d_right.weight
+        weight.data = weight.data.unsqueeze(1)
+        # Share the projection with the attention backend without registering
+        # another copy of the module on the child attention layer.
+        self.attn.llada3_params = SimpleNamespace(
+            qkv_conv1d_right=self.qkv_conv1d_right
         )
 
 
@@ -2183,6 +2577,11 @@ class BailingMoeV3ForCausalLM(nn.Module):
         self.config = config
         self.quant_config = quant_config
 
+        if is_llada3(config) and getattr(config, "_llada3_legacy_index", False):
+            from sglang.srt.configs.llada3_vl import TEXT_INDEX
+
+            self.safetensors_index_file = TEXT_INDEX
+
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.log_shared_experts_fusion()
@@ -2208,7 +2607,15 @@ class BailingMoeV3ForCausalLM(nn.Module):
                     use_attn_tp_group=get_parallel().enable_dp_lm_head,
                 )
             )
-            self.logits_processor = LogitsProcessor(config)
+            if is_llada3(config):
+                self.logits_processor = LLaDA3LogitsProcessor(config)
+                soldiff = getattr(config, "soldiff_config", None)
+                if soldiff:
+                    self.p_head = SoldiffOrderPrior(
+                        soldiff["prior"], config.hidden_size
+                    )
+            else:
+                self.logits_processor = LogitsProcessor(config)
         else:
             self.lm_head = PPMissingLayer()
 
@@ -2268,6 +2675,10 @@ class BailingMoeV3ForCausalLM(nn.Module):
         num_shared_experts = _get_bailing_num_shared_experts(hf_config)
         if num_shared_experts == 0:
             return None
+        if is_llada3(hf_config):
+            # The reference adds shared experts after the routed reduction.
+            # Fusing them changes BF16 rounding and can change later top-k IDs.
+            return "LLaDA3 uses a separate shared-expert reduction."
         if not get_moe_a2a_backend().is_none():
             return (
                 "A2A MoE backend (e.g., DeepEP) is enabled. Fused shared experts is "
@@ -2590,6 +3001,13 @@ class BailingMoeV3ForCausalLM(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        if getattr(forward_batch, "llada3_image", None) is not None:
+            image = forward_batch.llada3_image
+            input_embeds = image.inject(
+                positions, self.model.word_embeddings(input_ids)
+            )
+            forward_batch.llada3_image_rotary = image.rotary(positions)
+
         hidden_states = self.model(
             input_ids=input_ids,
             positions=positions,
@@ -2598,6 +3016,8 @@ class BailingMoeV3ForCausalLM(nn.Module):
             pp_proxy_tensors=pp_proxy_tensors,
         )
         if self.pp_group.is_last_rank:
+            if forward_batch.is_llada3_cache_only:
+                return LogitsProcessorOutput(next_token_logits=None)
             aux_hidden_states = None
             if self.capture_aux_hidden_states and isinstance(hidden_states, tuple):
                 hidden_states, aux_hidden_states = hidden_states
@@ -2673,6 +3093,8 @@ class BailingMoeV3ForCausalLM(nn.Module):
             (".qkv_proj", ".q_proj", "q"),
             (".qkv_proj", ".k_proj", "k"),
             (".qkv_proj", ".v_proj", "v"),
+            # Prefix replacement also packs q/k/v_conv1d_right into the
+            # distinct qkv_conv1d_right module on bidirectional KDA layers.
             (".qkv_conv1d", ".q_conv1d", 0),
             (".qkv_conv1d", ".k_conv1d", 1),
             (".qkv_conv1d", ".v_conv1d", 2),
@@ -2902,6 +3324,8 @@ class BailingMoeV3ForCausalLM(nn.Module):
                         )
                         weight_loader(param, loaded_weight)
             loaded_params.add(name)
+        if not is_nextn and is_llada3(self.config):
+            validate_llada3_projections(self, loaded_params)
         # DefaultModelLoader invokes each quant method immediately after this
         # method returns, so rebuild TP-local blocks before generic post-load
         # quantization can transform the scale layout.

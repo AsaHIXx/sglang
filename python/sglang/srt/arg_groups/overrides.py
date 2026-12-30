@@ -2517,6 +2517,9 @@ def _dllm_overlap_disable(view: Any) -> dict:
 
 @register_post_process
 def _dllm_page_size(view: Any) -> dict:
+    # LLaDA3 response blocks begin at the exact causal prompt boundary.
+    if view.dllm_algorithm == "LLaDA3LowConfidence":
+        return {} if view.page_size == 1 else {"page_size": 1}
     if view.dllm_algorithm is None:
         return {}
     from sglang.srt.dllm.config import DllmConfig

@@ -13,6 +13,7 @@ from typing import (
 
 import msgspec
 
+from sglang.srt.arg_groups.argparse_actions import OptionalBooleanAction
 from sglang.srt.arg_groups.arg_utils import (
     A,
     Arg,
@@ -69,6 +70,13 @@ class Observability(msgspec.Struct):
         Optional[str],
         "Folder path to dump requests from the last 5 min before a crash (if any). If not specified, crash dumping is disabled.",
     ] = None
+    enable_dllm_tpf: A[
+        bool,
+        Arg(
+            action=OptionalBooleanAction,
+            help="Report completion tokens per decode forward in usage.tpf for LLaDA3.",
+        ),
+    ] = False
     enable_metrics: A[bool, "Enable log prometheus metrics."] = False
     metrics_server_port: A[
         Optional[int],

@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.models.llada3_image import ImagePrefill
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
@@ -725,6 +726,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # dLLM committed positions are immutable, including literal mask-token IDs.
     # None when no request in the batch has a literal mask ID.
     dllm_prompt_mask: Optional[torch.Tensor] = None
+    # Only the read-only bidirectional pass. Clean and Verify stay causal.
+    is_llada3_preview: bool = False
+    # A fixed split count keeps graph and fallback previews on the same FA3 reduction.
+    llada3_preview_single_split: bool = False
+    # LLaDA3 BD context passes can commit KV and recurrent state without logits.
+    is_llada3_cache_only: bool = False
+    llada3_image: Optional[ImagePrefill] = None
+    llada3_image_rotary: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
 
     # For extend
     extend_num_tokens: Optional[int] = None
@@ -1301,6 +1310,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if model_runner.lora_manager is not None:
                 model_runner.lora_manager.reset_lora_batch()
             return ret
+
+        # LLaDA3 BD also uses ordinary EXTEND for causal prompt chunks.
+        # Image coordinates never apply to a denoise or verification block.
+        if (
+            ret.forward_mode == ForwardMode.EXTEND
+            and batch.reqs
+            and (image := getattr(batch.reqs[0], "llada3_image", None)) is not None
+        ):
+            if ret.batch_size != 1:
+                raise ValueError("LLaDA3 Air vision requires single-request prefill")
+            if batch.reqs[0].prefix_len < image.offset + image.height * image.width:
+                ret.llada3_image = image.to_device(device)
 
         # A dLLM denoise pass rewrites a fixed-size block in place. Context
         # encoding uses the ordinary EXTEND position path below.

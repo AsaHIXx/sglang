@@ -895,6 +895,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Initialize tokenizer and multimodalprocessor
         self.init_tokenizer_and_processor()
+        self.llada3_vision = None
+        self.disable_llada3_vision = get_spec().disable_llada3_vision
+        if get_spec().llada3_vision_path is not None:
+            from sglang.srt.arg_groups.model_override_base import resolving_view
+            from sglang.srt.multimodal.llada3_vision import LLaDA3Vision
+
+            self.llada3_vision = LLaDA3Vision.from_server_args(
+                resolving_view(server_args), self.model_config.hf_config, self.tokenizer
+            )
         self.init_shm_feature_writer()
 
         # Init inter-process communication
@@ -1416,6 +1425,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
     ):
+        if getattr(self, "disable_llada3_vision", False) and obj.contains_mm_input():
+            raise ValueError(
+                "Only text inputs are supported with --disable-llada3-vision"
+            )
         self.auto_create_handle_loop()
         if has_health_check_rid(obj.rid):
             # Before any state is created for the request.
@@ -1946,6 +1959,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             obj, mm_inputs
                         )
 
+            image = None
+            if contains_mm_input and getattr(self, "llada3_vision", None) is not None:
+                if not isinstance(obj, GenerateReqInput) or input_ids is None:
+                    raise ValueError("Expected a LLaDA3 Air image chat request")
+                image, input_ids = await self.llada3_vision.prepare(obj, input_ids)
+
             input_ids, token_type_ids, mm_inputs = self._truncate_embedding_input(
                 obj, input_ids, token_type_ids, mm_inputs, special_tokens_mask
             )
@@ -1961,6 +1980,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             tokenized_obj = self._create_tokenized_object(
                 obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
             )
+            if image is not None:
+                # Equal token IDs and dimensions do not imply equal image KV.
+                tokenized_obj.extra_key = image.cache_key
+                tokenized_obj.llada3_image = image.packet()
             if published_mm_inputs is not None and mm_inputs is not published_mm_inputs:
                 self._cancel_cuda_ipc_mm_inputs(
                     (published_mm_inputs,), keep_mm_inputs=mm_inputs
@@ -4800,6 +4823,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         "cached_tokens": request_stats.cached_tokens,
                     }
                 )
+                if request_stats.dllm_decode_forward_count:
+                    meta_info["dllm_decode_forward_count"] = (
+                        request_stats.dllm_decode_forward_count
+                    )
+                elif (
+                    recv_obj.spec_verify_ct
+                    and len(recv_obj.spec_verify_ct) > i
+                    and get_spec().speculative_algorithm == "LLADA3"
+                    and get_observability().enable_dllm_tpf
+                ):
+                    # One consumed Draft plus one Verify, including when Draft
+                    # ran early. A discarded private Preview earns no round.
+                    meta_info["dllm_decode_forward_count"] = (
+                        2 * recv_obj.spec_verify_ct[i]
+                    )
                 if (
                     recv_obj.weight_versions is not None
                     and (spans := recv_obj.weight_versions[i]) is not None
@@ -5495,6 +5533,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         populate_spec_info(
             meta_info,
             target_only_ct=request_stats.spec_target_only_ct,
+            num_proposed_drafts=request_stats.spec_num_proposed_drafts,
             num_draft_tokens=get_spec().speculative_num_draft_tokens,
             completion_tokens=recv_obj.completion_tokens[i],
             verify_ct=recv_obj.spec_verify_ct[i],

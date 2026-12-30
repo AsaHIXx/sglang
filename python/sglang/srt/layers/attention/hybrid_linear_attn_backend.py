@@ -544,6 +544,7 @@ class MambaAttnBackendBase(AttentionBackend):
             in_capture=in_capture,
             mamba_track_indices=getattr(forward_batch, "mamba_track_indices", None),
             ragged_verify_layout=forward_batch.ragged_verify_layout,
+            is_llada3_preview=getattr(forward_batch, "is_llada3_preview", False),
         )
 
     def _init_full_cg_prefill_metadata(self, forward_batch: ForwardBatch) -> None:
@@ -1115,6 +1116,7 @@ class MambaAttnBackendBase(AttentionBackend):
         in_capture: bool = False,
         mamba_track_indices: Optional[torch.Tensor] = None,
         ragged_verify_layout: Optional[RaggedVerifyLayout] = None,
+        is_llada3_preview: bool = False,
     ):
         if num_padding is None:
             if seq_lens_cpu is None:
@@ -1155,6 +1157,13 @@ class MambaAttnBackendBase(AttentionBackend):
                 total_bs=bs,
                 num_state_slots=self.state_pool.size + 1,
                 pad_slot_id=self.pad_slot_id,
+            )
+        if forward_mode.is_dllm_extend() and is_llada3_preview:
+            # Fixed-width BD only reads the translated prefix slots. Never stage
+            # track destinations or advance the ReplaySSM cursor for a preview.
+            return ForwardMetadata(
+                query_start_loc=self.cached_cuda_graph_verify_query_start_loc[: bs + 1],
+                mamba_cache_indices=self.state_indices_list[bs - 1],
             )
         # Refresh the static track-dest buffer in-place (translated); the captured
         # track-save reads it, leaving the handed-in InputBuffer slot read-only.

@@ -164,6 +164,7 @@ def _record_spec_verify(
     cap_len: Optional[int],
     *,
     has_draft_proposals: bool = True,
+    num_proposed_drafts: Optional[int] = None,
 ) -> None:
     """Record a completed decode round in its own proposal population."""
     req.spec_verify_ct += 1
@@ -171,6 +172,10 @@ def _record_spec_verify(
         req.spec_target_only_ct += 1
         return
     req.spec_num_correct_drafts += num_correct_drafts
+    if num_proposed_drafts is not None:
+        req.spec_num_proposed_drafts = (
+            req.spec_num_proposed_drafts or 0
+        ) + num_proposed_drafts
     req.update_spec_correct_drafts_histogram(num_correct_drafts)
     if block_accept_len is not None:
         req.spec_num_block_accept_tokens += block_accept_len
@@ -1173,6 +1178,7 @@ class SchedulerBatchResultProcessor:
                     None if block_accept_lens is None else block_accept_lens[i],
                     None if cap_lens is None else cap_lens[i],
                     has_draft_proposals=result.has_draft_proposals,
+                    num_proposed_drafts=result.num_proposed_drafts_per_req,
                 )
 
     def _accept_grammar_tokens(
@@ -1364,6 +1370,7 @@ class SchedulerBatchResultProcessor:
                 None if block_accept_lens is None else block_accept_lens[i],
                 None if cap_lens is None else cap_lens[i],
                 has_draft_proposals=result.has_draft_proposals,
+                num_proposed_drafts=result.num_proposed_drafts_per_req,
             )
             req.time_stats.set_last_decode_finish_time()
             req.output_ids.extend(accept_tokens)
@@ -1484,6 +1491,7 @@ class SchedulerBatchResultProcessor:
                 num_accept_tokens=num_generated_tokens,
                 num_block_accept_tokens=result.num_block_accept_tokens,
                 num_cap_tokens=result.num_cap_tokens,
+                num_proposed_drafts_per_req=result.num_proposed_drafts_per_req,
             )
         if get_observability().enable_metrics:
             self.metrics_collector.increment_decode_cuda_graph_pass(

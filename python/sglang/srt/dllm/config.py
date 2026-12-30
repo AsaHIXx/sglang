@@ -1,8 +1,42 @@
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.configs.llada3 import is_llada3
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.server_args import ServerArgs
+
+
+def load_algorithm_config(path: str | None) -> dict[str, Any]:
+    """Read the algorithm options before model or graph construction."""
+    if path is None:
+        return {}
+    try:
+        import yaml
+    except ImportError:
+        raise ImportError(
+            "Please install PyYAML to use YAML config files. `pip install pyyaml`"
+        )
+    with open(path, "r") as f:
+        options = yaml.safe_load(f)
+    if options is None:
+        return {}
+    if not isinstance(options, dict):
+        raise ValueError("The dLLM algorithm config must be a YAML mapping")
+    return options
+
+
+def resolved_algorithm_config(cfg) -> dict[str, Any]:
+    options = load_algorithm_config(cfg.dllm_algorithm_config)
+    if getattr(cfg, "llada3_fast", None) == "bd":
+        # Respect explicit policies and only capture a fixed confidence canvas.
+        options.setdefault("greedy_sample", True)
+        options.setdefault("cache_only_clean", True)
+        options.setdefault("reuse_preview_metadata", True)
+        options.setdefault(
+            "preview_cuda_graph",
+            options.get("position_selection", "confidence") == "confidence",
+        )
+    return options
 
 
 class DllmConfig:
@@ -39,7 +73,6 @@ class DllmConfig:
     def from_server_args(
         server_args: ServerArgs,
     ):
-
         cfg = resolving_view(server_args)
         if cfg.dllm_algorithm is None:
             return None
@@ -64,6 +97,13 @@ class DllmConfig:
         if not architectures:
             raise RuntimeError("The model config does not declare an architecture")
         arch = architectures[0]
+        if arch == "BailingMoeV3ForCausalLM" and is_llada3(model_config.hf_config):
+            contract = model_config.hf_config.llada3_config
+            DLLM_PARAMS[arch] = {
+                "block_size": contract["block_size"],
+                "mask_id": contract["mask_token_id"],
+                "algorithm": "LLaDA3LowConfidence",
+            }
         # Other models may not define these diffusion config fields.
         if arch == "NemotronLabsDiffusionModel":
             mask_id = model_config.hf_config.mask_token_id
@@ -158,24 +198,28 @@ class DllmConfig:
             1 if cfg.max_running_requests is None else cfg.max_running_requests
         )
 
-        algorithm_config = {}
-        if cfg.dllm_algorithm_config is not None:
-            try:
-                import yaml
-            except ImportError:
-                raise ImportError(
-                    "Please install PyYAML to use YAML config files. "
-                    "`pip install pyyaml`"
+        algorithm_config = resolved_algorithm_config(cfg)
+        block_size = algorithm_config.get("block_size", block_size)
+
+        if (
+            cfg.dllm_algorithm == "LLaDA3LowConfidence"
+            and block_size != params["block_size"]
+        ):
+            raise ValueError("LLaDA3 BD must use the checkpoint block size")
+
+        if (
+            cfg.dllm_algorithm == "LLaDA3LowConfidence"
+            and algorithm_config.get("position_selection", "confidence") != "confidence"
+        ):
+            prior = getattr(model_config.hf_config, "soldiff_config", None)
+            if (
+                not prior
+                or not prior.get("prior")
+                or prior.get("inference", {}).get("block_size") != block_size
+            ):
+                raise ValueError(
+                    "SolDiff requires a trained prior with matching block size"
                 )
-            with open(cfg.dllm_algorithm_config, "r") as f:
-                loaded = yaml.safe_load(f)
-            algorithm_config = {} if loaded is None else loaded
-
-            if not isinstance(algorithm_config, dict):
-                raise ValueError("The dLLM algorithm config must be a YAML mapping")
-
-            # Parse common algorithm configurations
-            block_size = algorithm_config.get("block_size", block_size)
 
         if algorithm_cls.requires_separate_context_encoding:
             algorithm_cls.validate_block_size(block_size)

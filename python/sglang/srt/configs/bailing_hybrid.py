@@ -20,6 +20,7 @@ from typing import Union
 
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.llada3 import resolve_llada3_config
 from sglang.srt.configs.mamba_utils import (
     KimiLinearCacheParams,
     KimiLinearStateShape,
@@ -166,6 +167,8 @@ class BailingHybridConfig(PretrainedConfig):
             tie_word_embeddings=tie_word_embeddings,
             **kwargs,
         )
+
+        resolve_llada3_config(self)
 
     @property
     def layers_block_type(self):

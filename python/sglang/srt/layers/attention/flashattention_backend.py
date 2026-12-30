@@ -885,6 +885,33 @@ class FlashAttentionBackend(AttentionBackend):
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             self._refill_swa_write_locations(forward_batch, in_capture=in_capture)
 
+        if forward_mode.is_dllm_extend() and forward_batch.is_llada3_preview:
+            # A fixed-width BD preview already includes the block in seq_lens.
+            # Reuse the decode page buffers, but keep its unit Q stride intact.
+            buffers = self.decode_cuda_graph_metadata
+            key = ("llada3_preview", bs)
+            if in_capture:
+                width = forward_batch.positions.numel() // bs
+                buffers[key] = FlashAttentionMetadata(
+                    cache_seqlens_int32=buffers["cache_seqlens"][:bs],
+                    cu_seqlens_q=buffers["cu_seqlens_q"][: bs + 1] * width,
+                    cu_seqlens_k=buffers["cu_seqlens_k"][: bs + 1],
+                    page_table=buffers["page_table"][:bs],
+                    max_seq_len_q=width,
+                    max_seq_len_k=self.max_kv_len,
+                )
+            metadata = buffers[key]
+            self._set_decode_page_metadata(
+                forward_batch.iteration_ids,
+                metadata,
+                req_pool_indices,
+                seq_lens,
+                seq_len_delta=0,
+            )
+            self.forward_metadata = metadata
+            self.forward_metadata_spec_decode_expand = None
+            return
+
         if self._capture_unified_verify_metadata(forward_batch):
             if in_capture:
                 self._bind_metadata_buffers(
@@ -1652,8 +1679,11 @@ class FlashAttentionBackend(AttentionBackend):
                         metadata, metadata_expand
                     )
 
-        elif forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed(
-            include_draft_extend_v2=True
+        elif (
+            forward_batch.is_llada3_preview
+            or forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed(
+                include_draft_extend_v2=True
+            )
         ):
             metadata.cache_seqlens_int32 = seqlens_in_batch.to(torch.int32)
             metadata.max_seq_len_k = eager_max_k
@@ -2036,6 +2066,15 @@ class FlashAttentionBackend(AttentionBackend):
         if return_lse and self.use_mla:
             raise NotImplementedError("MLA extend does not return an LSE.")
         num_splits = self.num_splits if layer.num_splits is None else layer.num_splits
+        # The graph sees a capacity-sized page table. Eager execution
+        # sees the live KV length. FA3 can otherwise split the same prefix
+        # differently and change the BF16 confidence at a reveal threshold.
+        if (
+            forward_batch.forward_mode == ForwardMode.DLLM_EXTEND
+            and forward_batch.is_llada3_preview
+            and forward_batch.llada3_preview_single_split
+        ):
+            num_splits = 1
         extend_lse = None
         cp_active = is_cp_active(forward_batch)
 
@@ -2100,7 +2139,8 @@ class FlashAttentionBackend(AttentionBackend):
             layer.sliding_window_size is not None and layer.sliding_window_size > -1
         )
         causal = not (
-            layer.is_cross_attention
+            forward_batch.is_llada3_preview
+            or layer.is_cross_attention
             or layer.attn_type
             in (AttentionType.ENCODER_ONLY, AttentionType.DECODER_BIDIRECTIONAL)
         )
@@ -2631,7 +2671,7 @@ class FlashAttentionBackend(AttentionBackend):
                         max_seqlen_q=metadata.max_seq_len_q,
                         max_seqlen_k=max_seqlen_k,
                         softmax_scale=layer.scaling,
-                        causal=True,
+                        causal=not forward_batch.is_llada3_preview,
                         return_softmax_lse=forward_batch.mha_return_lse,
                         out=_fa_out,
                         **kwargs,

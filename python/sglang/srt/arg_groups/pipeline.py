@@ -119,6 +119,20 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(validate_uocr_document_config, server_args)
     run_hook(validate_sampling_mask_max_tokens, server_args)
     run_hook(validate_metrics_server_port, server_args)
+    if cfg.llada3_fast is not None:
+        from sglang.srt.arg_groups.speculative_hook import handle_llada3_fast
+
+        # Select auto before deciding whether to use an embedded proposal head.
+        run_hook(handle_llada3_fast, server_args)
+    if (
+        cfg.llada3_fast is not None
+        or cfg.llada3_vision_path is not None
+        or cfg.disable_llada3_vision
+        or cfg.disable_llada3_correction_head
+    ):
+        from sglang.srt.configs.llada3_vl import configure_llada3_vl
+
+        run_hook(configure_llada3_vl, server_args)
     # Before any reader of speculative_algorithm: the flag may reset it.
     run_hook(handle_aux_hidden_state_capture, server_args)
 

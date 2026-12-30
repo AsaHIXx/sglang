@@ -159,6 +159,22 @@ def _resolve_speculative_algorithm_alias(
     return speculative_algorithm
 
 
+def _validate_air_fusion(cfg) -> None:
+    both = getattr(cfg, "llada3_air_fused_moe", False)
+    draft = getattr(cfg, "llada3_air_fused_draft", False)
+    if not (both or draft):
+        return
+    if both and draft:
+        raise ValueError(
+            "--llada3-air-fused-moe and --llada3-air-fused-draft are mutually exclusive"
+        )
+    flag = "--llada3-air-fused-moe" if both else "--llada3-air-fused-draft"
+    if not getattr(cfg, "llada3_correction_head", None):
+        raise ValueError(f"{flag} requires --llada3-correction-head")
+    if getattr(cfg, "llada3_fast", None) != "self-spec":
+        raise ValueError(f"{flag} requires --llada3-fast self-spec")
+
+
 def handle_speculative_decoding(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if (
@@ -225,6 +241,30 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     )
 
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    if (
+        getattr(cfg, "llada3_correction_head", None) is not None
+        and cfg.speculative_algorithm != "LLADA3"
+    ):
+        raise ValueError(
+            "--llada3-correction-head requires --speculative-algorithm LLADA3"
+        )
+
+    fast_mode = getattr(cfg, "llada3_fast", None)
+    if fast_mode in ("ar", "bd"):
+        from sglang.srt.configs.llada3 import is_llada3
+
+        hf = model_config_of(server_args).hf_config
+        if hf.architectures[0] != "BailingMoeV3ForCausalLM" or not is_llada3(hf):
+            raise ValueError(
+                "--llada3-fast requires a bidirectional Bailing V3 checkpoint"
+            )
+    if not getattr(cfg, "llada3_correction_head", None):
+        _validate_air_fusion(cfg)
+        # An eligible multi-slot native sampler owns the same switches.
+        # Its graph and layout checks run in _handle_llada3 below.
+        if fast_mode != "self-spec":
+            _reject_headless_tuning(cfg)
 
     # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
     # EAGLE/NEXTN to FROZEN_KV_MTP. A registered algorithm opts in itself.
@@ -358,6 +398,323 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # itself: handed the stand-in, its `declare_resolution` calls would
             # stash on that instead.
             algo.handle_server_args(server_args)
+
+
+def handle_llada3_fast(server_args: ServerArgs) -> None:
+    """Select the native algorithm before model, graph and memory planning."""
+    cfg = resolving_view(server_args)
+    mode = cfg.llada3_fast
+    if mode == "auto":
+        if (cfg.speculative_algorithm or "").upper() == "LLADA3":
+            mode = "self-spec"
+        elif cfg.dllm_algorithm == "LLaDA3LowConfidence":
+            mode = "bd"
+        else:
+            mode = "ar"
+    spec = "LLADA3" if mode == "self-spec" else None
+    dllm = "LLaDA3LowConfidence" if mode == "bd" else None
+    if (
+        mode not in ("ar", "bd", "self-spec")
+        or (cfg.speculative_algorithm or "").upper() not in ("", spec)
+        or cfg.enable_return_aux_hidden_states
+        or cfg.dllm_algorithm not in (None, dllm)
+        or (cfg.dllm_algorithm_config and not dllm)
+        or cfg.speculative_draft_model_path
+        or (cfg.llada3_correction_head and not spec)
+    ):
+        raise ValueError(
+            f"--llada3-fast {mode} requires native LLADA3 decoding "
+            "with a matching algorithm"
+        )
+    declare_resolution(
+        server_args,
+        "handle_llada3_fast",
+        llada3_fast=mode,
+        **({"speculative_algorithm": spec} if spec else {}),
+        **({"dllm_algorithm": dllm} if dllm else {}),
+        attention_backend=cfg.attention_backend or "fa3",
+    )
+
+
+def _reject_headless_tuning(cfg):
+    for option in (
+        "llada3_adaptive_verify",
+        "llada3_overlap_draft",
+        "llada3_sharded_vocab",
+        "llada3_draft_expert_capacity",
+    ):
+        if getattr(cfg, option, False):
+            flag = option.replace("_", "-")
+            raise ValueError(
+                f"--{flag} requires --llada3-correction-head or a supported native batched preset"
+            )
+
+
+def _native_llada3_batch(cfg, hf):
+    """Bound the automatic preset to local projections with tuned B8 layouts."""
+    from sglang.srt.speculative.llada3_head_config import VOCAB_SIZE
+
+    return (
+        2 <= (cfg.max_running_requests or 8) <= 32
+        and cfg.tp_size in (1, 2, 4)
+        and not cfg.disable_radix_cache
+        and getattr(hf, "vocab_size", None) == VOCAB_SIZE
+        and cfg.quantization is None
+        and cfg.dtype in ("auto", "bfloat16", "bf16")
+        and cfg.moe_a2a_backend in (None, "none")
+        and cfg.moe_runner_backend in ("auto", "triton")
+        and (
+            getattr(hf, "num_experts", None),
+            getattr(hf, "hidden_size", None),
+            getattr(hf, "moe_intermediate_size", None),
+            getattr(hf, "num_attention_heads", None),
+        )
+        in ((128, 1536, 512, 16), (512, 2560, 768, 32))
+        and getattr(hf, "num_experts_per_tok", None) == 8
+        and getattr(hf, "norm_topk_prob", None)
+        and getattr(hf, "moe_router_enable_expert_bias", None)
+        and getattr(hf, "score_function", None) == "sigmoid"
+    )
+
+
+def _validate_llada3_draft_routing(cfg, hf) -> None:
+    capacity = getattr(cfg, "llada3_draft_expert_capacity", None)
+    if capacity in (None, 0):
+        return
+    if capacity != 16:
+        raise ValueError("LLaDA3 draft routing requires capacity 16")
+    if (
+        hf.num_experts not in (128, 512)
+        or hf.num_experts_per_tok != 8
+        or not hf.norm_topk_prob
+        or not hf.moe_router_enable_expert_bias
+        or hf.score_function != "sigmoid"
+        or cfg.moe_a2a_backend not in (None, "none")
+        or cfg.moe_runner_backend not in ("auto", "triton")
+    ):
+        raise ValueError(
+            "LLaDA3 BR16 requires a biased, normalized sigmoid top-8 router "
+            "with 128 or 512 experts and the local Triton MoE runner"
+        )
+
+
+def _llada3_prefill_graph(graph, locked, *, single_correction: bool):
+    """Opt in to native KDA breakable graphs for short causal prompts only."""
+    # Keep this explicit even on CUDA. FA3 pins absorbed MLA during breakable
+    # capture, while eager short prompts without a cached prefix use one-shot
+    # MHA. Their BF16 rounding can change subsequent token choices.
+    from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
+
+    if not (
+        single_correction
+        and (Phase.PREFILL, "backend") in locked
+        and graph.prefill.backend == Backend.BREAKABLE
+    ):
+        return with_phase(graph, Phase.PREFILL, backend=Backend.DISABLED)
+
+    # Bucket sizes are token counts. Limit total context too, so a tiny
+    # extension after a long Radix hit uses the regular eager path.
+    prefill = graph.prefill
+    buckets = prefill.bs
+    if not any((Phase.PREFILL, key) in locked for key in ("bs", "max_bs")):
+        limit = min(prefill.max_bs or 192, 192)
+        buckets = [n for n in (32, 64, 96, 128, 160) if n < limit] + [limit]
+    limit = max(buckets) if buckets else prefill.max_bs
+    return with_phase(
+        graph,
+        Phase.PREFILL,
+        bs=buckets,
+        max_bs=limit,
+        max_seq_len=prefill.max_seq_len or limit,
+    )
+
+
+def _handle_llada3(server_args: ServerArgs) -> None:
+    """In-model bidirectional draft, then a single linear causal verify."""
+    from sglang.srt.configs.llada3 import is_llada3
+    from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
+
+    cfg = resolving_view(server_args)
+    hf = model_config_of(server_args).hf_config
+    if hf.architectures[0] != "BailingMoeV3ForCausalLM" or not is_llada3(hf):
+        raise ValueError("LLADA3 requires a bidirectional Bailing V3 checkpoint")
+    if cfg.device != "cuda" or any(
+        size != 1
+        for size in (
+            cfg.pp_size,
+            cfg.dp_size,
+            cfg.ep_size,
+            cfg.attn_cp_size,
+            cfg.dcp_size,
+        )
+    ):
+        raise ValueError("LLADA3 requires CUDA with tensor parallelism only")
+    if cfg.disaggregation_mode != "null" or cfg.enable_lora or cfg.dllm_algorithm:
+        raise ValueError("LLADA3 does not support PD disaggregation, LoRA or dLLM mode")
+    if cfg.speculative_draft_model_path or cfg.speculative_draft_attention_backend:
+        raise ValueError("LLADA3 drafts with the target model and attention backend")
+    if (
+        cfg.speculative_adaptive
+        or cfg.speculative_num_steps not in (None, 1)
+        or cfg.speculative_eagle_topk not in (None, 1)
+    ):
+        raise ValueError("LLADA3 requires a single fixed-width draft pass")
+    if (
+        cfg.linear_attn_verify_backend not in (None, "triton")
+        or cfg.enable_linear_replayssm
+        or cfg.enable_linear_replayssm_spec
+    ):
+        raise ValueError(
+            "LLADA3 preview requires Triton KDA verify with materialized prefix states"
+        )
+    if cfg.enable_deterministic_inference:
+        raise ValueError("LLADA3 does not support deterministic inference")
+    if any(b not in (None, "fa3") for b in attention_backends_of(cfg)):
+        raise ValueError("LLADA3 requires FA3 for both prefill and decode")
+    if (
+        cfg.speculative_accept_threshold_single != 1.0
+        or cfg.speculative_accept_threshold_acc != 1.0
+    ):
+        raise ValueError("LLADA3 only supports exact acceptance")
+    fast = getattr(cfg, "llada3_fast", None) == "self-spec"
+    graph = cfg.cuda_graph_config
+    locked = getattr(server_args, "_cuda_graph_config_locked", ())
+    if (Phase.DECODE, "backend") not in locked:
+        backend = Backend.FULL if fast else Backend.DISABLED
+        graph = with_phase(graph, Phase.DECODE, backend=backend)
+    elif graph.decode.backend == Backend.BREAKABLE:
+        raise ValueError("LLADA3 requires the full or disabled decode graph backend")
+
+    _validate_air_fusion(cfg)
+    width = cfg.speculative_num_draft_tokens
+    full = graph.decode.backend == Backend.FULL
+    auto_batch = False
+    if cfg.llada3_correction_head is not None:
+        from sglang.srt.speculative.llada3_head_config import resolve_head
+
+        if (
+            cfg.load_format == "dummy"
+            or cfg.quantization is not None
+            or cfg.dtype not in ("auto", "bfloat16", "bf16")
+        ):
+            raise ValueError("LLADA3 correction requires the registered BF16 weights")
+        head = resolve_head(
+            cfg.model_path,
+            cfg.llada3_correction_head,
+            hf,
+            cfg.tp_size,
+            cfg.max_running_requests,
+        )
+        if fast:
+            # Air shares the head but uses separate B8 and B16 graphs. Explicit
+            # width/overlap/verify choices keep a fixed multi-slot policy.
+            auto_batch = (
+                head.batched
+                and hf.num_experts == 512
+                and full
+                and width is None
+                and cfg.llada3_overlap_draft is None
+                and cfg.llada3_adaptive_verify is None
+                and not cfg.disable_radix_cache
+            )
+            defaults = {
+                "llada3_draft_expert_capacity": 16,
+                "llada3_adaptive_verify": not head.batched or auto_batch,
+                "llada3_overlap_draft": full and (not head.batched or auto_batch),
+                "llada3_sharded_vocab": full and cfg.tp_size in (2, 4, 8),
+            }
+            declare_resolution(
+                server_args,
+                "llada3_fast",
+                **{k: v for k, v in defaults.items() if getattr(cfg, k) is None},
+            )
+        _validate_llada3_draft_routing(cfg, hf)
+        # The reservation is the largest possible round. Never publish a
+        # 16-token request over an 8-token allocation.
+        if (
+            head.batched
+            and not auto_batch
+            and getattr(cfg, "llada3_adaptive_verify", False)
+        ):
+            raise ValueError(
+                "--llada3-adaptive-verify requires a single running request"
+            )
+        required = 8 if head.batched and not auto_batch else 16
+        if width not in (None, required):
+            raise ValueError(
+                f"--llada3-correction-head requires a {required}-token window"
+            )
+        width = required
+        declare_resolution(
+            server_args,
+            "_handle_llada3",
+            llada3_correction_head=head.path,
+            max_running_requests=cfg.max_running_requests or 1,
+            speculative_use_rejection_sampling=True,
+        )
+    else:
+        if cfg.max_running_requests is None:
+            declare_resolution(server_args, "_handle_llada3", max_running_requests=8)
+        if fast and full and width in (None, 8) and _native_llada3_batch(cfg, hf):
+            auto_batch = width is None and cfg.llada3_adaptive_verify is not False
+            if not auto_batch and cfg.llada3_adaptive_verify:
+                raise ValueError("Adaptive Verify requires a B16 single-request path")
+            width = 16 if auto_batch else 8
+            defaults = {
+                "llada3_adaptive_verify": auto_batch,
+                "llada3_draft_expert_capacity": 16,
+                "llada3_sharded_vocab": cfg.tp_size > 1,
+                "llada3_overlap_draft": auto_batch,
+            }
+            declare_resolution(
+                server_args,
+                "llada3_fast",
+                speculative_use_rejection_sampling=True,
+                **{k: v for k, v in defaults.items() if getattr(cfg, k) is None},
+            )
+        elif width == 8:
+            raise ValueError(
+                "Native B8 requires a supported batched --llada3-fast self-spec preset"
+            )
+        elif fast:
+            _reject_headless_tuning(cfg)
+        if width is None:
+            width = 16
+        if width not in (8, 16, 32):
+            raise ValueError("LLADA3 requires a 16 or 32 token window")
+    if width > hf.llada3_config["block_size"]:
+        raise ValueError("LLADA3 window exceeds the checkpoint block size")
+    sharded = getattr(cfg, "llada3_sharded_vocab", False)
+    overlap = getattr(cfg, "llada3_overlap_draft", False)
+    if sharded or overlap:
+        if graph.decode.backend != Backend.FULL:
+            raise ValueError(
+                "LLaDA3 draft overlap and sharded vocabulary require "
+                "--cuda-graph-backend-decode full"
+            )
+        if overlap and width != 16:
+            raise ValueError("LLaDA3 draft overlap requires a single-request B16 path")
+        if sharded and cfg.tp_size not in (2, 4, 8):
+            raise ValueError("--llada3-sharded-vocab requires TP2 or TP4 or TP8")
+    declare_resolution(
+        server_args,
+        "_handle_llada3",
+        llada3_batch_decode=auto_batch,
+        speculative_num_steps=1,
+        speculative_eagle_topk=1,
+        speculative_num_draft_tokens=width,
+        disable_overlap_schedule=True,
+        attention_backend="fa3",
+        linear_attn_verify_backend="triton",
+        enable_mixed_chunk=False,
+        cuda_graph_config=_llada3_prefill_graph(
+            graph,
+            locked,
+            single_correction=cfg.llada3_correction_head is not None
+            and width == 16
+            and not auto_batch,
+        ),
+    )
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:

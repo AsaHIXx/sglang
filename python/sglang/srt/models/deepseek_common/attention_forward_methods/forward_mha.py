@@ -195,6 +195,10 @@ class DeepseekMHAForwardMixin:
                 layer_id=self.layer_id,
             )
 
+    def apply_mha_rope(self, positions, q_pe, k_pe, forward_batch):
+        """Apply positional encoding before writing the prefill KV cache."""
+        return self.rotary_emb(positions, q_pe, k_pe)
+
     def forward_normal_prepare(
         self: DeepseekV2AttentionMLA,
         positions: torch.Tensor,
@@ -258,7 +262,7 @@ class DeepseekMHAForwardMixin:
             return q_out, k_out, v_out, forward_batch
 
         if self.rotary_emb is not None:
-            q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+            q_pe, k_pe = self.apply_mha_rope(positions, q_pe, k_pe, forward_batch)
         q[..., self.qk_nope_head_dim :] = q_pe
 
         self._set_mla_kv_buffer(latent_cache, kv_a, k_pe, forward_batch)

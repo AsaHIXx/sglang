@@ -293,7 +293,16 @@ def _any_row_with_seed(has_seed: np.ndarray, top_ks: np.ndarray) -> bool:
     """
     if not (has_seed & (top_ks > 1)).any():
         return False
-    if get_spec().speculative_algorithm is not None:
+    spec = get_spec()
+    if spec.speculative_algorithm is not None:
+        if (
+            spec.speculative_algorithm == "LLADA3"
+            and spec.llada3_correction_head is not None
+            and spec.speculative_num_draft_tokens == 16
+        ):
+            # Single-request correction stages position-keyed uniforms from
+            # the host request. It needs no generic sampler seed buffer.
+            return False
         print_warning_once(
             "sampling_seed is ignored with speculative decoding unless "
             "--enable-deterministic-inference is set."

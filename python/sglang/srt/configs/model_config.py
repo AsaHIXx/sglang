@@ -863,7 +863,12 @@ class ModelConfig:
         inkling2_loop_share_cache: bool = False,
         load_format: Optional[str] = None,
         allow_legacy_dspine: bool = False,
+        llada3_text_config: Optional[dict] = None,
+        safetensors_shards: Optional[frozenset[str]] = None,
+        safetensors_partial_shards: Optional[dict[str, tuple[str, ...]]] = None,
     ) -> None:
+        self.safetensors_shards = safetensors_shards
+        self.safetensors_partial_shards = safetensors_partial_shards
         # Parse args
         self.model_path = model_path
         self.revision = revision
@@ -911,16 +916,27 @@ class ModelConfig:
             config_kwargs["allow_legacy_dspine"] = is_draft_model and (
                 allow_legacy_dspine or speculative_algorithm == "DSPINE"
             )
-        self.hf_config = copy.deepcopy(
-            config_reader(
-                self.model_path,
-                trust_remote_code=trust_remote_code,
-                revision=revision,
-                model_override_args=self.model_override_args,
-                model_config_parser=model_config_parser,
-                **config_kwargs,
+        if llada3_text_config is not None:
+            from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
+
+            self.hf_config = BailingHybridConfig.from_dict(
+                copy.deepcopy(llada3_text_config)
             )
-        )
+            self.hf_config._name_or_path = self.model_path
+            self.hf_config.update(self.model_override_args)
+        else:
+            self.hf_config = copy.deepcopy(
+                config_reader(
+                    self.model_path,
+                    trust_remote_code=trust_remote_code,
+                    revision=revision,
+                    model_override_args=self.model_override_args,
+                    model_config_parser=model_config_parser,
+                    **config_kwargs,
+                )
+            )
+        if safetensors_shards is not None and llada3_text_config is None:
+            self.hf_config._llada3_legacy_index = True
         if (
             get_platform().is_npu
             and self.hf_config.model_type == "longcat_flash"
@@ -1331,6 +1347,17 @@ class ModelConfig:
             if is_draft_model
             else cfg.decrypted_config_file
         )
+        if not is_draft_model and getattr(cfg, "llada3_packed_vl", False):
+            from sglang.srt.configs.llada3_vl import TEXT_CONFIG
+
+            checkpoint = cfg._llada3_checkpoint
+            if checkpoint.text_config is None:
+                override_config_file = TEXT_CONFIG
+            kwargs.update(
+                llada3_text_config=checkpoint.text_config,
+                safetensors_shards=checkpoint.whole,
+                safetensors_partial_shards=checkpoint.partial,
+            )
         # A config can be built before the load-format hook, so apply the
         # path-forced format here too. A draft's named format wins.
         from sglang.srt.arg_groups.model_path_hook import load_format_forced_by_path

@@ -21,6 +21,9 @@ class DllmReqPhase(str, enum.Enum):
 
 
 class ReqDllmMixin:
+    # Cumulative denoising work survives block commits and request retraction.
+    dllm_decode_forward_count: int = 0
+
     def init_diffusion_llm(self: Req, dllm_config: DllmConfig):
         self.dllm_config = dllm_config
         self.dllm_block_offset = 0

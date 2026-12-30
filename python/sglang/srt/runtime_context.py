@@ -1394,6 +1394,11 @@ def uses_multimodal_ipc() -> bool:
     config = getattr(args, "_model_config", None)
     if config is not None and getattr(config, "is_multimodal", False) is True:
         return True
+    # LLaDA3 Air reports a text architecture while its tokenizer worker
+    # dispatches projected image rows to all language ranks.
+    spec = (_CONTEXT._config_bags or {}).get("spec")
+    if spec is not None and spec.llada3_vision_path is not None:
+        return True
     # A split encoder can serve a language rank with no local vision tower.
     # The standalone --language-model-only mode rejects multimodal input.
     disagg = (_CONTEXT._config_bags or {}).get("disagg")

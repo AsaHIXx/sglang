@@ -1218,6 +1218,21 @@ class DeepseekMLAForwardMixin:
 
             _kvb_v = mla_correction.prepare_v_correction(self, attn_output)
 
+        # Fused value expansion consumes the gate. LoRA must apply its
+        # correction before gating, so retain the regular projection there.
+        if (
+            attention_output_gate is not None
+            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+            and not kv_b_lora
+        ):
+            project = getattr(self, "try_project_gated_mla", None)
+            if project is not None:
+                gated = project(attn_output, attention_output_gate, forward_batch)
+                if gated is not None:
+                    return _finish_absorb_output(
+                        self, gated.flatten(1), None, topk_indices
+                    )
+
         attn_bmm_output = self.project_mla_values(attn_output, zero_allocator)
         if _SGLANG_EXPERIMENTAL_LORA_OPTI:
             from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (

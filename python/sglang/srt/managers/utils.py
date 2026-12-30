@@ -318,6 +318,11 @@ class GenerationBatchResult:
     # `EAGLEWorkerV2._forward_prefill_batch` (`pp_size == 1`) or
     # `copy_pp_prefill_result_to_host` (`pp_size > 1`).
     prefill_draft_host: Optional[PrefillDraftHostRows] = None
+    # Optional host mirror when a synchronous worker already read acceptance.
+    new_seq_lens_cpu: Optional[torch.Tensor] = None
+    # Dynamic verify windows can be narrower than the configured output stride.
+    # Count draft slots only, excluding the bonus. None keeps fixed-width stats.
+    num_proposed_drafts_per_req: Optional[int] = None
 
     @property
     def has_sampled_token_ids(self) -> bool:
@@ -335,6 +340,31 @@ class GenerationBatchResult:
 
     def get_num_generated_tokens(self, batch_size: int) -> int:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
+
+    def has_host_only_spec_output(self) -> bool:
+        """A synchronous verifier already returned the entire token-only result.
+
+        Only for a sampled decode without logprobs or hidden states. Any
+        additional output handled by copy_to_cpu must keep the normal D2H path.
+        """
+        logits = self.logits_output
+        return (
+            self.has_sampled_token_ids
+            and self.next_token_ids.is_cpu
+            and self.accept_lens is not None
+            and self.accept_lens.is_cpu
+            and self.dllm_block_done is None
+            and self.block_accept_lens is None
+            and self.cap_lens is None
+            and self.routed_experts_output is None
+            and self.indexer_topk_output is None
+            and self.kv_weight_version_record is None
+            and self.expert_distribution_metrics is None
+            and self.forward_auxiliary_output is None
+            and logits is not None
+            and logits.sampling_mask_output is None
+            and logits.auxiliary_device_output is None
+        )
 
     @torch.profiler.record_function("copy_result_to_cpu")
     def copy_to_cpu(

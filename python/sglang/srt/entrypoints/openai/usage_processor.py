@@ -51,6 +51,9 @@ class UsageProcessor:
             image_tokens=image_tokens,
             audio_tokens=audio_tokens,
             video_tokens=video_tokens,
+            dllm_decode_forward_count=sum(
+                r["meta_info"].get("dllm_decode_forward_count", 0) for r in responses
+            ),
         )
 
     @staticmethod
@@ -64,6 +67,7 @@ class UsageProcessor:
         image_tokens: int = 0,
         audio_tokens: int = 0,
         video_tokens: int = 0,
+        dllm_decode_forward_count: int = 0,
     ) -> UsageInfo:
         # index % n_choices == 0 marks the first choice of a prompt
         total_prompt_tokens = sum(
@@ -90,6 +94,7 @@ class UsageProcessor:
             image_tokens=image_tokens,
             audio_tokens=audio_tokens,
             video_tokens=video_tokens,
+            dllm_decode_forward_count=dllm_decode_forward_count,
         )
 
     @staticmethod
@@ -101,6 +106,7 @@ class UsageProcessor:
         image_tokens: int = 0,
         audio_tokens: int = 0,
         video_tokens: int = 0,
+        dllm_decode_forward_count: int = 0,
     ) -> UsageInfo:
         """Calculate token usage information"""
         # `cached_tokens` is already a PromptTokensDetails (or None) carrying the
@@ -122,6 +128,11 @@ class UsageProcessor:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
+            tpf=(
+                completion_tokens / dllm_decode_forward_count
+                if dllm_decode_forward_count > 0
+                else None
+            ),
             prompt_tokens_details=details,
             reasoning_tokens=reasoning_tokens,
             completion_tokens_details=CompletionTokensDetails(

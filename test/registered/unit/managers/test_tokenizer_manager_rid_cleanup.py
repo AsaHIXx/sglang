@@ -911,6 +911,32 @@ class TestStoredRequestStats(CustomTestCase):
         self.assertEqual(reused.out_list, [])
         self.assertIs(tm.rid_to_state[rid], reused)
 
+    def test_llada3_decode_forward_count(self):
+        for spec, enabled, preview_count, expected in (
+            ("LLADA3", True, 0, 6),
+            ("LLADA3", False, 0, None),
+            ("EAGLE", True, 0, None),
+            (None, True, 5, 5),
+        ):
+            with self.subTest(spec=spec, enabled=enabled):
+                tm = _make_tokenizer_manager(self)
+                override = get_context().override_server_args(
+                    speculative_algorithm=spec, enable_dllm_tpf=enabled
+                )
+                override.install()
+                self.addCleanup(override.restore)
+                rid = "llada3_tpf"
+                state = tm.rid_to_state[rid] = _make_req_state(rid)
+                state.obj.stream = True
+                row = _make_batch_str_output(rid, _NOT_FINISHED)
+                row.spec_verify_ct = [3] if spec else []
+                row.request_stats = [
+                    _request_stats(dllm_decode_forward_count=preview_count)
+                ]
+                asyncio.run(tm._handle_batch_output(row))
+                meta = state.out_list[-1]["meta_info"]
+                self.assertEqual(meta.get("dllm_decode_forward_count"), expected)
+
     def test_terminal_meta_info_carries_queue_time_without_metrics(self):
         """With metrics off, a generation request's terminal meta_info
         carries the scheduler queue_time, as the Rust frontend's terminal

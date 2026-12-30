@@ -241,6 +241,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
         # Usage tracking
         prompt_tokens = {}
         completion_tokens = {}
+        decode_forward_counts = {}
         reasoning_tokens = {}
         cached_tokens = {}
         hidden_states = {}
@@ -265,6 +266,11 @@ class OpenAIServingCompletion(OpenAIServingBase):
                 completion_tokens[index] = content["meta_info"].get(
                     "completion_tokens", 0
                 )
+                # Counts are cumulative per choice, including intermediate frames.
+                if "dllm_decode_forward_count" in content["meta_info"]:
+                    decode_forward_counts[index] = content["meta_info"][
+                        "dllm_decode_forward_count"
+                    ]
                 reasoning_tokens[index] = content["meta_info"].get(
                     "reasoning_tokens", 0
                 )
@@ -430,6 +436,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
                         prompt_tokens=prompt_tokens.get(index, 0),
                         completion_tokens=completion_tokens.get(index, 0),
                         reasoning_tokens=reasoning_tokens.get(index, 0),
+                        dllm_decode_forward_count=decode_forward_counts.get(index, 0),
                     )
 
                 yield f"data: {chunk.model_dump_json()}\n\n"
@@ -514,6 +521,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
                     reasoning_tokens,
                     completion_tokens,
                     cached_tokens=cached_tokens,
+                    dllm_decode_forward_count=sum(decode_forward_counts.values()),
                     n_choices=request.n,
                     enable_cache_report=get_serving().enable_cache_report,
                 )
