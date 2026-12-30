@@ -19,6 +19,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from sglang.srt.configs.llada3_vl import load_llada3_vl_config
 from sglang.srt.models.llada3_image import END, IMAGE, START, LLaDA3Image
 
 _MAX_TOKENS = 1024
@@ -179,7 +180,7 @@ class LLaDA3Vision:
             raise ValueError(
                 "LLaDA3 Air vision requires unfused prefill RoPE. Use fa3."
             )
-        layout = getattr(hf, "ling3_mla_rope_semantics", None) or {}
+        layout = getattr(hf, "llada3_mla_rope_semantics", None) or {}
         if (
             hf.architectures[0] != "BailingMoeV3ForCausalLM"
             or hf.hidden_size != 2560
@@ -207,11 +208,9 @@ class LLaDA3Vision:
         )
 
         directory = Path(directory)
-        config = json.loads((directory / "config.json").read_bytes())
-        if config.get("model_type") != "bailing_moe_v3_vl":
-            raise ValueError(
-                "--llada3-vision-path requires the original Ling-3.2-air directory"
-            )
+        config = load_llada3_vl_config(directory)
+        if not config:
+            raise ValueError("--llada3-vision-path requires a LLaDA3 Air VL directory")
         cfg = config["vision_config"]
         processor = json.loads((directory / "preprocessor_config.json").read_bytes())
         if (
@@ -239,7 +238,7 @@ class LLaDA3Vision:
             != (16, 2, 2)
             or config["text_config"]["mrope_section"] != [8, 12, 12]
         ):
-            raise ValueError("Incompatible Ling-3.2-air vision configuration")
+            raise ValueError("Incompatible LLaDA3 Air vision configuration")
         self.processor = Qwen2VLImageProcessor(
             patch_size=16,
             temporal_patch_size=2,

@@ -34,7 +34,13 @@ class TestPackAirVL(CustomTestCase):
         write, sha = module["write_json"], module["sha256"]
 
         text = {
-            "soldiff_config": {"prior": {"architecture": "OrderPrior"}},
+            "model_type": "bailing_hybrid",
+            "architectures": ["BailingMoeV3ForCausalLM"],
+            "ling3_mla_rope_semantics": {"runtime_layout": "half_split"},
+            "soldiff_config": {
+                "format": "ling3-soldiff-sglang-v1",
+                "prior": {"architecture": "OrderPrior"},
+            },
             "archive_config": {
                 "block_size": 32,
                 "mask_token_id": 156894,
@@ -44,7 +50,12 @@ class TestPackAirVL(CustomTestCase):
             "kda_archive_bidirectional_preview": True,
         }
         write(
-            src / "config.json", dict(model_type="bailing_moe_v3_vl", text_config=text)
+            src / "config.json",
+            dict(
+                model_type="bailing_moe_v3_vl",
+                text_config=text,
+                auto_map={"AutoConfig": "source.SourceConfig"},
+            ),
         )
         write(hybrid / "text-config.json", text)
         write(src / "soldiff_prior.json", {})
@@ -117,6 +128,16 @@ class TestPackAirVL(CustomTestCase):
         torch.testing.assert_close(packed_head(index), self.state, rtol=0, atol=0)
         config = json.loads((self.output / "config.json").read_bytes())
         text = config["text_config"]
+        self.assertNotIn("auto_map", config)
+        self.assertEqual(config["model_type"], "llada3_moe_vl")
+        self.assertEqual(config["architectures"], ["LLaDA3MoeVLModelLM"])
+        self.assertEqual(text["model_type"], "llada3_moe")
+        self.assertEqual(text["architectures"], ["LLaDA3MoeModelLM"])
+        self.assertNotIn("ling3_mla_rope_semantics", text)
+        self.assertEqual(
+            text["llada3_mla_rope_semantics"], {"runtime_layout": "half_split"}
+        )
+        self.assertEqual(config["soldiff_config"]["format"], "llada3-soldiff-sglang-v1")
         self.assertNotIn("soldiff_config", text)
         self.assertNotIn("archive_config", text)
         self.assertNotIn("kda_archive_bidirectional_preview", text)

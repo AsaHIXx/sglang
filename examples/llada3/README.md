@@ -7,9 +7,20 @@ MODEL=/path/to/LLaDA3.0-Air-Preview
 python -m sglang.launch_server --model-path "$MODEL" --served-model-name llada3
 ```
 
-Use `"model": "llada3"` in chat requests. The unified export embeds the decoding settings in `text_config.llada3_config` in `config.json`. Earlier split exports use a separate `hybrid/` text manifest.
+Use `"model": "llada3"` in chat requests. The launcher reads the following identifiers from the unified `config.json` and maps the text model to SGLang's native implementation. It does not require `--trust-remote-code`.
 
-For these exports the launcher selects self-speculation, TP4, one running request, vision and the bundled head. The single-request TP4 preset uses a 16-token draft window, adaptive verification, sharded vocabulary and draft overlap on supported hardware. Sample with a positive temperature and `top_k=20` to use the head. Greedy decoding bypasses it. AR and BD use the same language weights without loading the head.
+| Field | Value |
+| --- | --- |
+| `model_type` | `llada3_moe_vl` |
+| `architectures` | `["LLaDA3MoeVLModelLM"]` |
+| `text_config.model_type` | `llada3_moe` |
+| `text_config.architectures` | `["LLaDA3MoeModelLM"]` |
+| `text_config.llada3_mla_rope_semantics` | `pair_interleaved` projection layout and `half_split` runtime layout |
+| `soldiff_config.format` | `llada3-soldiff-sglang-v1` |
+
+The decoding settings live in `text_config.llada3_config`. The `ling3` reasoning and tool parsers match the chat template. The serving preset requires the unified export. The offline packer below accepts a registered split export as input.
+
+For this export the launcher selects self-speculation, TP4, one running request, vision and the bundled head. The single-request TP4 preset uses a 16-token draft window, adaptive verification, sharded vocabulary and draft overlap on supported hardware. Sample with a positive temperature and `top_k=20` to use the head. Greedy decoding bypasses it. AR and BD use the same language weights without loading the head.
 
 | Goal | Extra launch arguments |
 | --- | --- |
@@ -43,6 +54,8 @@ PYTHONPATH="$PWD/python:${PYTHONPATH:-}" python examples/llada3/pack_air_vl.py \
   --source "$MERGED_VL" --head "$HEAD_PT" --output "$MODEL"
 ```
 
+The packer targets the native SGLang loader. It removes the old model `auto_map` from the converted config. For a standalone Transformers release, supply matching LLaDA3 model code and mappings.
+
 The packer checks the source proofs and head, then verifies each tensor after writing. It publishes the output directory only after all workers succeed. The default is two workers and a 10 GiB target per shard. Use `--workers 1` for lower memory use or `--max-shard-size` to set a target in bytes. A tensor larger than the target occupies its own shard.
 
 The root `model.safetensors.index.json` maps every tensor to a shard. Language, vision, prior and correction tensors can share a shard.
@@ -67,4 +80,4 @@ select the original table checksums. A conflicting declaration is rejected.
 The registered external `.pt` override still works for those releases. New heads
 with no registry entry must be embedded. These checks detect weight mismatches
 against the supplied config. Use a trusted checkpoint source.
-Legacy text and split VL exports still require their original proof files.
+The offline packer and registered text-only checkpoints still require their original proof files.

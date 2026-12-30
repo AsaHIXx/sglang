@@ -15,6 +15,8 @@ from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.speculative_hook import handle_llada3_fast
 from sglang.srt.configs.llada3_vl import INDEX, configure_llada3_vl
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.hf_transformers import get_config
+from sglang.srt.parser.template_detection import resolve_auto_parsers
 from sglang.srt.server_args import ServerArgs, prepare_server_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -41,12 +43,19 @@ class TestLLaDA3Presets(CustomTestCase):
     def unified(self):
         (self.root / "preprocessor_config.json").write_text("{}")
         cfg = {
-            "model_type": "bailing_moe_v3_vl",
+            "model_type": "llada3_moe_vl",
+            "architectures": ["LLaDA3MoeVLModelLM"],
+            "auto_map": {"AutoConfig": "configuration_llada3_moe_vl.LLaDA3MoeVLConfig"},
             "correction_head_config": {"variant": "TVCE", "tensor_sha256": "1" * 64},
-            "soldiff_config": {"prior": {"architecture": "OrderPrior"}},
+            "soldiff_config": {
+                "format": "llada3-soldiff-sglang-v1",
+                "prior": {"architecture": "OrderPrior"},
+            },
             "text_config": {
-                "architectures": ["BailingMoeV3ForCausalLM"],
-                "model_type": "bailing_hybrid",
+                "architectures": ["LLaDA3MoeModelLM"],
+                "model_type": "llada3_moe",
+                "max_position_embeddings": 262144,
+                "llada3_mla_rope_semantics": {"runtime_layout": "half_split"},
                 "mrope_section": [8, 12, 12],
             },
         }
@@ -190,7 +199,15 @@ class TestLLaDA3Presets(CustomTestCase):
             },
         )
         self.assertNotIn("mrope_section", view.text_config)
-        self.assertIn("soldiff_config", view.text_config)
+        self.assertEqual(view.text_config["model_type"], "bailing_hybrid")
+        self.assertEqual(view.text_config["architectures"], ["BailingMoeV3ForCausalLM"])
+        self.assertEqual(
+            view.text_config["llada3_mla_rope_semantics"]["runtime_layout"],
+            "half_split",
+        )
+        self.assertEqual(
+            view.text_config["soldiff_config"]["format"], "llada3-soldiff-sglang-v1"
+        )
         self.assertEqual((self.root / "config.json").read_bytes(), original)
         cfg = self.launch(
             "--llada3-fast",
@@ -214,6 +231,21 @@ class TestLLaDA3Presets(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "conflicts"):
             self.launch(*external, "--disable-llada3-correction-head")
 
+    def test_public_config_and_parser_detection_without_remote_code(self):
+        self.unified()
+        public = get_config(str(self.root), trust_remote_code=False)
+        self.assertEqual(public.model_type, "llada3_moe_vl")
+        self.assertEqual(public.architectures, ["LLaDA3MoeVLModelLM"])
+        self.assertEqual(public.text_config.model_type, "llada3_moe")
+        self.assertEqual(public.text_config.architectures, ["LLaDA3MoeModelLM"])
+        args = self.parse("--reasoning-parser", "auto", "--tool-call-parser", "auto")
+        with patch("sglang.srt.hf_transformers.get_tokenizer", return_value=None):
+            resolve_auto_parsers(args)
+        cfg = resolving_view(args)
+        self.assertEqual(
+            (cfg.reasoning_parser, cfg.tool_call_parser), ("ling3", "ling3")
+        )
+
     def test_text_view_applies_only_to_the_main_model(self):
         self.unified()
         args = self.parse()
@@ -233,20 +265,34 @@ class TestLLaDA3Presets(CustomTestCase):
             self.assertNotIn("safetensors_shards", init.call_args.kwargs)
             self.assertNotIn("safetensors_partial_shards", init.call_args.kwargs)
 
-    def test_legacy_vl_only_gets_defaults_with_head_metadata(self):
-        (self.root / "hybrid").mkdir()
-        (self.root / "hybrid/text-config.json").write_text("{}")
+    def test_other_vl_models_do_not_get_air_defaults(self):
+        self.unified()
         path = self.root / "config.json"
-        cfg = {"model_type": "bailing_moe_v3_vl"}
+        cfg = json.loads(path.read_bytes())
+        cfg["model_type"] = "bailing_moe_v3_vl"
+        cfg["architectures"] = ["BailingMoeV3VLForConditionalGeneration"]
         path.write_text(json.dumps(cfg))
         args = self.parse()
         self.assertIsNone(args.llada3_fast)
         self.assertEqual(args.tp_size, 1)
-        cfg["clover_correction_head"] = {"variant": "TVCE"}
-        path.write_text(json.dumps(cfg))
-        args = self.parse()
-        self.assertEqual(args.llada3_fast, "self-spec")
-        self.assertEqual(args.tp_size, 4)
+
+    def test_reject_inconsistent_release_metadata(self):
+        self.unified()
+        path = self.root / "config.json"
+        original = path.read_bytes()
+        for section, key, value in (
+            (None, "architectures", ["OtherVLModel"]),
+            ("text_config", "model_type", "bailing_hybrid"),
+            ("text_config", "architectures", ["OtherModel"]),
+            ("soldiff_config", "format", "unknown"),
+        ):
+            with self.subTest(section=section, key=key):
+                cfg = json.loads(original)
+                target = cfg[section] if section else cfg
+                target[key] = value
+                path.write_text(json.dumps(cfg))
+                with self.assertRaisesRegex(ValueError, "LLaDA3|SolDiff"):
+                    self.launch("--llada3-fast", "ar")
 
     def test_bad_manifest_fails_before_loading_weights(self):
         self.unified()

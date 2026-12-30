@@ -935,8 +935,6 @@ class ModelConfig:
                     **config_kwargs,
                 )
             )
-        if safetensors_shards is not None and llada3_text_config is None:
-            self.hf_config._llada3_legacy_index = True
         if (
             get_platform().is_npu
             and self.hf_config.model_type == "longcat_flash"
@@ -1348,11 +1346,7 @@ class ModelConfig:
             else cfg.decrypted_config_file
         )
         if not is_draft_model and getattr(cfg, "llada3_packed_vl", False):
-            from sglang.srt.configs.llada3_vl import TEXT_CONFIG
-
             checkpoint = cfg._llada3_checkpoint
-            if checkpoint.text_config is None:
-                override_config_file = TEXT_CONFIG
             kwargs.update(
                 llada3_text_config=checkpoint.text_config,
                 safetensors_shards=checkpoint.whole,

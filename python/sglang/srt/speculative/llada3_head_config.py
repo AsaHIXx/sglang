@@ -10,12 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from sglang.srt.configs.llada3 import LEGACY_EXPORT_NAME, legacy_export_namespace
-from sglang.srt.configs.llada3_vl import (
-    INDEX,
-    _vl_config,
-    head_metadata,
-    is_llada3_air_vl,
-)
+from sglang.srt.configs.llada3_vl import INDEX, load_llada3_vl_config
 
 WIDTHS = {"tiny": 1536, "air": 2560}
 VALID_END = {"tiny": 157153, "air": 157179}
@@ -96,10 +91,7 @@ def _digest(path: Path) -> str:
 
 def export_proof(root: str | Path, hf=None) -> Path:
     """Select only the backbone proof associated with this export's text view."""
-    root = Path(root)
-    directory = root
-    if is_llada3_air_vl(root):
-        directory = root / "hybrid"
+    directory = Path(root)
     proof = directory / "llada3-export-proof.json"
     if proof.exists():
         return proof
@@ -108,7 +100,7 @@ def export_proof(root: str | Path, hf=None) -> Path:
         return previous
     if hf is None:
         # The offline packer has no initialized ModelConfig.
-        config = json.loads((root / "config.json").read_bytes())
+        config = json.loads((directory / "config.json").read_bytes())
         hf = SimpleNamespace(**config.get("text_config", config))
     namespace = legacy_export_namespace(hf)
     return directory / f"{namespace}-export-proof.json" if namespace else proof
@@ -149,11 +141,11 @@ def _unified_air_export(spec) -> _Export:
 
 
 def lookup_export(root: str | Path, hf=None) -> _Export:
-    config = _vl_config(Path(root))
-    if "correction_head_config" in config:
-        return _unified_air_export(config["correction_head_config"])
+    config = load_llada3_vl_config(Path(root))
+    if config:
+        return _unified_air_export(config.get("correction_head_config"))
 
-    # Legacy text and split VL exports do not carry a weight binding.
+    # Text-only checkpoints use the registered backbone proof.
     proof = export_proof(root, hf)
     export = _EXPORTS.get(_digest(proof))
     if export is None:
@@ -177,11 +169,13 @@ def _head_digest(path: Path) -> str:
 def _air_tvce_digest(path: Path, inode: int, mtime_ns: int, size: int) -> bool:
     digest = _head_digest(path)
     if is_packed_head(path):
-        config = _vl_config(path.parent)
-        if "correction_head_config" in config:
+        config = load_llada3_vl_config(path.parent)
+        if config:
             return (
                 digest
-                == _unified_air_export(config["correction_head_config"]).tensor_sha256
+                == _unified_air_export(
+                    config.get("correction_head_config")
+                ).tensor_sha256
             )
     return any(
         export.model == "air" and digest in (export.tvce, export.tensor_sha256)
@@ -219,7 +213,7 @@ def resolve_head(
     # extensionless blobs in different directories.
     path = path.absolute() if packed else path.resolve()
     if packed:
-        spec = head_metadata(_vl_config(root))
+        spec = load_llada3_vl_config(root).get("correction_head_config")
         if (
             model != "air"
             or not export.tensor_sha256

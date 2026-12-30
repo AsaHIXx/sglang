@@ -2577,11 +2577,6 @@ class BailingMoeV3ForCausalLM(nn.Module):
         self.config = config
         self.quant_config = quant_config
 
-        if is_llada3(config) and getattr(config, "_llada3_legacy_index", False):
-            from sglang.srt.configs.llada3_vl import TEXT_INDEX
-
-            self.safetensors_index_file = TEXT_INDEX
-
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.log_shared_experts_fusion()

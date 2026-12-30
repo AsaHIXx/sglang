@@ -122,19 +122,6 @@ class TestLLaDA3HeadConfig(CustomTestCase):
                 with self.subTest(tp=tp, slots=slots), self.assertRaises(ValueError):
                     self._resolve(tp, slots)
 
-    def test_packed_air_binds_only_nested_proof(self):
-        self._select("air", "tvce")
-        hybrid = self.root / "hybrid"
-        hybrid.mkdir()
-        self.proof.rename(hybrid / self.proof.name)
-        self.proof.write_text("tiny")
-        with patch.object(heads, "is_llada3_air_vl", return_value=True):
-            self.assertEqual(self._resolve(8, 3).model, "air")
-            self.proof.write_text("air")
-            (hybrid / self.proof.name).unlink()
-            with self.assertRaisesRegex(ValueError, "proof"):
-                self._resolve(8, 3)
-
     def test_unified_air_checks_metadata_and_each_indexed_tensor(self):
         self._select("air", "tvce")
         export = heads.lookup_export(self.root)
@@ -149,7 +136,8 @@ class TestLLaDA3HeadConfig(CustomTestCase):
             config.write_text(
                 json.dumps(
                     {
-                        "model_type": "bailing_moe_v3_vl",
+                        "model_type": "llada3_moe_vl",
+                        "architectures": ["LLaDA3MoeVLModelLM"],
                         "correction_head_config": spec,
                     }
                 )
@@ -219,40 +207,18 @@ class TestLLaDA3HeadConfig(CustomTestCase):
             self.path = self.root / "weights.pt"
             self.assertEqual(self._resolve().sha256, export.tvce)
 
-    def test_legacy_snapshot_uses_the_named_shard_and_nested_proof(self):
+    def test_release_never_falls_back_to_an_export_proof(self):
         self._select("air", "tvce")
-        directory = self.root / "hybrid"
-        directory.mkdir()
-        (directory / "text-config.json").write_text("{}")
-        self.proof.rename(directory / self.proof.name)
-        state = {"preview": torch.tensor([3.0])}
-        digest = tensor_digest(state)
         (self.root / "config.json").write_text(
             json.dumps(
                 {
-                    "model_type": "bailing_moe_v3_vl",
-                    "clover_correction_head": {
-                        "variant": "TVCE",
-                        "tensor_sha256": digest,
-                    },
+                    "model_type": "llada3_moe_vl",
+                    "architectures": ["LLaDA3MoeVLModelLM"],
                 }
             )
         )
-        self.path = self.root / "mixed.safetensors"
-        save_file(
-            {
-                PREFIX + "preview": state["preview"],
-                "p_head.norm.weight": torch.zeros(2),
-            },
-            self.root / "blob",
-        )
-        self.path.symlink_to("blob")
-        export = replace(heads.lookup_export(self.root), tensor_sha256=digest)
-        with patch.dict(heads._EXPORTS, {_sha(b"air"): export}):
-            head = self._resolve()
-            self.assertEqual(Path(head.path).name, self.path.name)
-            self.assertEqual(head.sha256, digest)
-            self.assertTrue(heads.is_air_tvce_head(head.path))
+        with self.assertRaisesRegex(ValueError, "TVCE"):
+            self._resolve()
 
     def test_rejects_unsafe_indexed_head_path(self):
         index = self.root / heads.INDEX

@@ -17,7 +17,7 @@ from safetensors.torch import save_file
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import validate_declarations
-from sglang.srt.configs.llada3_vl import TEXT_INDEX, configure_llada3_vl
+from sglang.srt.configs.llada3_vl import INDEX, configure_llada3_vl
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
@@ -71,26 +71,42 @@ class TestLLaDA3VLCheckpoint(CustomTestCase):
             llada3_vision_path=None,
             served_model_name=None,
             tokenizer_path=None,
+            llada3_correction_head=None,
+            disable_llada3_correction_head=False,
         )
 
     def _pack(self):
-        hybrid = self.root / "hybrid"
-        hybrid.mkdir()
-        (self.root / "config.json").write_text('{"model_type":"bailing_moe_v3_vl"}')
-        (hybrid / "text-config.json").write_text(
-            '{"architectures":["BailingMoeV3ForCausalLM"]}'
-        )
+        cfg = {
+            "model_type": "llada3_moe_vl",
+            "architectures": ["LLaDA3MoeVLModelLM"],
+            "text_config": {
+                "model_type": "llada3_moe",
+                "architectures": ["LLaDA3MoeModelLM"],
+            },
+            "soldiff_config": {
+                "format": "llada3-soldiff-sglang-v1",
+                "prior": {"architecture": "OrderPrior"},
+            },
+            "correction_head_config": {"variant": "TVCE", "tensor_sha256": "a" * 64},
+        }
+        (self.root / "config.json").write_text(json.dumps(cfg))
         (self.root / "preprocessor_config.json").write_text("{}")
-        weights = {"lm_head.weight": "text.safetensors"}
-        (hybrid / "text-index.json").write_text(json.dumps({"weight_map": weights}))
+        names = ["lm_head.weight", "model.norm.weight"] + [
+            f"p_head.{name}.weight" for name in ("norm", "gate_up", "score")
+        ]
+        weights = dict.fromkeys(names, "text.safetensors")
+        save_file({k: torch.ones(1) for k in names}, self.root / "text.safetensors")
         weights["model.visual.weight"] = "vision.safetensors"
         weights["linear_proj.weight"] = "vision.safetensors"
-        (self.root / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": weights})
+        weights["correction_head.preview"] = "head.safetensors"
+        save_file(
+            {"correction_head.preview": torch.ones(1)}, self.root / "head.safetensors"
         )
-        save_file({"lm_head.weight": torch.ones(1)}, self.root / "text.safetensors")
-        # A TP worker opening the marker instead of filtering it out must fail.
-        (self.root / "vision.safetensors").write_bytes(b"vision only")
+        (self.root / INDEX).write_text(json.dumps({"weight_map": weights}))
+        save_file(
+            {"model.visual.weight": torch.ones(1), "linear_proj.weight": torch.ones(1)},
+            self.root / "vision.safetensors",
+        )
 
     def test_packed_language_shards(self):
         self._pack()
@@ -102,8 +118,16 @@ class TestLLaDA3VLCheckpoint(CustomTestCase):
         with get_context().override_server_args(model_path="dummy", device="cpu"):
             loader = DefaultModelLoader(LoadConfig())
             _, files, use_safetensors = loader._prepare_weights(
-                str(self.root), None, True, None, TEXT_INDEX
+                str(self.root), None, True, None, INDEX
             )
+            source = DefaultModelLoader.Source(
+                str(self.root),
+                None,
+                prefix="",
+                fall_back_to_pt=False,
+                safetensors_shards=cfg._llada3_checkpoint.whole,
+            )
+            files = loader._select_safetensors_files(source, files)
         self.assertTrue(use_safetensors)
         self.assertEqual(files, [str(self.root / "text.safetensors")])
 
@@ -274,7 +298,7 @@ class TestLLaDA3Vision(CustomTestCase):
             hidden_size=2560,
             qk_rope_head_dim=64,
             rope_parameters={"rope_theta": 6000000, "partial_rotary_factor": 1},
-            ling3_mla_rope_semantics={
+            llada3_mla_rope_semantics={
                 "projection_layout": "pair_interleaved",
                 "runtime_layout": "half_split",
             },

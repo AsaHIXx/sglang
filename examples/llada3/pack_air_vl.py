@@ -20,14 +20,18 @@ from safetensors.torch import save_file
 from sglang.srt.configs.llada3 import legacy_export_namespace
 from sglang.srt.configs.llada3_vl import (
     INDEX,
-    TEXT_CONFIG,
-    TEXT_INDEX,
+    SOLDIFF_FORMAT,
+    TEXT_ARCH,
+    TEXT_MODEL_TYPE,
     VISION,
-    is_llada3_air_vl,
+    VL_ARCH,
+    VL_MODEL_TYPE,
 )
 from sglang.srt.speculative.llada3_head_config import export_proof, lookup_export
 from sglang.srt.speculative.llada3_packed import PREFIX, tensor_digest
 
+TEXT_CONFIG = "hybrid/text-config.json"
+TEXT_INDEX = "hybrid/text-index.json"
 AUX = (*VISION, "p_head.")
 
 
@@ -148,25 +152,37 @@ def pack(source, head, output, workers, max_shard_size=10 << 30):
 
 
 def _pack(source, head, output, workers, max_shard_size):
-    if not is_llada3_air_vl(source) or not (source / TEXT_CONFIG).is_file():
+    config = json.loads((source / "config.json").read_bytes())
+    if (
+        config.get("model_type") != "bailing_moe_v3_vl"
+        or not (source / TEXT_CONFIG).is_file()
+    ):
         raise ValueError("Expected a complete local LLaDA3 Air VL export")
-    info = lookup_export(source)
+    source_text = SimpleNamespace(**config["text_config"])
+    info = lookup_export(source / "hybrid", source_text)
     if info.model != "air" or not info.tensor_sha256 or sha256(head) != info.tvce:
         raise ValueError("Unregistered Air TVCE checkpoint")
     state = torch.load(head, map_location="cpu", weights_only=True)
     digest = tensor_digest(state)
     if digest != info.tensor_sha256:
         raise ValueError("TVCE tensor digest mismatch")
-    config = json.loads((source / "config.json").read_bytes())
     weights = json.loads((source / INDEX).read_bytes())["weight_map"]
     if any(k.startswith(PREFIX) for k in weights):
         raise ValueError("Input already contains a correction head")
     proof = json.loads((source / "hybrid/soldiff-export-proof.json").read_bytes())
-    backbone_proof = export_proof(source)
+    backbone_proof = export_proof(source / "hybrid", source_text)
     checksums = verify_source(source, weights, config, proof, backbone_proof)
     # Verify the original export before normalizing the published config.
     text = config["text_config"]
+    # The split export's custom model classes implement the source architecture.
+    # The converted directory uses SGLang's native LLaDA3 config registration.
+    config.pop("auto_map", None)
+    config.update(model_type=VL_MODEL_TYPE, architectures=[VL_ARCH])
+    text.update(model_type=TEXT_MODEL_TYPE, architectures=[TEXT_ARCH])
+    if "ling3_mla_rope_semantics" in text:
+        text["llada3_mla_rope_semantics"] = text.pop("ling3_mla_rope_semantics")
     config["soldiff_config"] = text.pop("soldiff_config")
+    config["soldiff_config"]["format"] = SOLDIFF_FORMAT
     if "llada3_config" not in text:
         namespace = legacy_export_namespace(SimpleNamespace(**text))
         if namespace:

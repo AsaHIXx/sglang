@@ -20,6 +20,7 @@ from typing import Dict, Optional, Type, Union
 import torch
 from huggingface_hub import snapshot_download
 
+from sglang.srt.configs import llada3_vl
 from sglang.srt.configs.all_configs import (
     AfmoeConfig,
     BailingHybridConfig,
@@ -221,6 +222,29 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         XllmConfig,
     ]
 }
+
+
+# Startup checks and tokenizers read the public VL config before the TP
+# workers receive the LLaDA3 text view. Resolve both types without remote code.
+class _LLaDA3MoeConfig(BailingHybridConfig):
+    model_type = llada3_vl.TEXT_MODEL_TYPE
+
+    # Transformers generates a dataclass constructor on each subclass
+    # unless it explicitly preserves the parent's custom initializer.
+    __init__ = BailingHybridConfig.__init__
+
+
+class _LLaDA3MoeVLConfig(BailingMoeV3VLConfig):
+    model_type = llada3_vl.VL_MODEL_TYPE
+
+    def __init__(self, text_config=None, **kwargs):
+        if isinstance(text_config, dict):
+            text_config = _LLaDA3MoeConfig(**text_config)
+        super().__init__(text_config=text_config, **kwargs)
+
+
+_CONFIG_REGISTRY[_LLaDA3MoeConfig.model_type] = _LLaDA3MoeConfig
+_CONFIG_REGISTRY[_LLaDA3MoeVLConfig.model_type] = _LLaDA3MoeVLConfig
 
 
 # DeepSeek V3.2 / V4 reuse the V3 config schema. Subclass the upstream

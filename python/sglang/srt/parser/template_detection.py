@@ -1044,7 +1044,12 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
     elif arch in (
         "BailingMoeV3ForCausalLM",
         "BailingMoeV3VLForConditionalGeneration",
-    ) or model_type in ("bailing_hybrid", "bailing_moe_v3_vl"):
+    ) or model_type in (
+        "bailing_hybrid",
+        "bailing_moe_v3_vl",
+        "llada3_moe",
+        "llada3_moe_vl",
+    ):
         reasoning_parser, tool_call_parser = "ling3", "ling3"
     elif is_deepseek_v41_arch(arch=arch, model_type=model_type):
         reasoning_parser, tool_call_parser = "deepseek-v41", "deepseekv41"

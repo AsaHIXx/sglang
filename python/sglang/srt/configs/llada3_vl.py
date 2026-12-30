@@ -10,8 +10,11 @@ from pathlib import Path
 INDEX = "model.safetensors.index.json"
 VISION = ("model.visual.", "linear_proj.")
 NON_TEXT = (*VISION, "correction_head.")
-TEXT_CONFIG = "hybrid/text-config.json"
-TEXT_INDEX = "hybrid/text-index.json"
+VL_MODEL_TYPE = "llada3_moe_vl"
+VL_ARCH = "LLaDA3MoeVLModelLM"
+TEXT_MODEL_TYPE = "llada3_moe"
+TEXT_ARCH = "LLaDA3MoeModelLM"
+SOLDIFF_FORMAT = "llada3-soldiff-sglang-v1"
 
 
 def _weight_map(path):
@@ -21,42 +24,59 @@ def _weight_map(path):
     return weights
 
 
-def _vl_config(root: Path):
+def load_llada3_vl_config(root: Path) -> dict:
+    """Recognize the public Air VL export without importing checkpoint code."""
     path = root / "config.json"
-    legacy = (root / "hybrid/text-config.json").is_file()
-    # Unified exports identify themselves in config.json. Optional export
-    # records may be removed or edited independently of the weights.
     if not path.is_file():
         return {}
     try:
         config = json.loads(path.read_bytes())
     except (UnicodeDecodeError, json.JSONDecodeError):
-        if legacy:
-            raise
         return {}
+    if not isinstance(config, dict) or config.get("model_type") != VL_MODEL_TYPE:
+        return {}
+    if config.get("architectures") != [VL_ARCH]:
+        raise ValueError(f"Expected LLaDA3 VL architecture {VL_ARCH} in {root}")
+    return config
+
+
+def _language_config(vl: dict) -> dict:
+    """Map the public architecture to the existing SGLang text implementation."""
+    text = vl.get("text_config")
     if (
-        isinstance(config, dict)
-        and config.get("model_type") == "bailing_moe_v3_vl"
-        and ("correction_head_config" in config or legacy)
+        not isinstance(text, dict)
+        or text.get("model_type") != TEXT_MODEL_TYPE
+        or text.get("architectures") != [TEXT_ARCH]
     ):
-        return config
-    return {}
+        raise ValueError(
+            f"Expected LLaDA3 text_config with {TEXT_MODEL_TYPE} and {TEXT_ARCH}"
+        )
+    prior = vl.get("soldiff_config")
+    if (
+        not isinstance(prior, dict)
+        or prior.get("format") != SOLDIFF_FORMAT
+        or not prior.get("prior")
+        or "soldiff_config" in text
+    ):
+        raise ValueError(
+            f"Expected a single root SolDiff configuration in {SOLDIFF_FORMAT} format"
+        )
 
-
-def is_llada3_air_vl(root: Path) -> bool:
-    return bool(_vl_config(root))
-
-
-def head_metadata(config):
-    # Historical exports use the training-time field name.
-    return config.get("correction_head_config", config.get("clover_correction_head"))
+    # Only the vision encoder needs the M-RoPE sections. Keep the public
+    # config intact for the tokenizer, image processor and head validation.
+    language = dict(
+        text,
+        model_type="bailing_hybrid",
+        architectures=["BailingMoeV3ForCausalLM"],
+        soldiff_config=prior,
+    )
+    language.pop("mrope_section", None)
+    return language
 
 
 @dataclass(frozen=True)
 class AirCheckpoint:
-    # Legacy roots supply a separate HF text config. Unified exports embed
-    # the text config and optionally interleave text and image tensors.
-    text_config: dict | None
+    text_config: dict
     whole: frozenset[str]
     partial: dict[str, tuple[str, ...]]
 
@@ -70,8 +90,8 @@ def apply_packed_air_defaults(parser, argv, args):
     """
     if not args.model_path:
         return args
-    config = _vl_config(Path(args.model_path))
-    if not {"clover_correction_head", "correction_head_config"}.intersection(config):
+    config = load_llada3_vl_config(Path(args.model_path))
+    if "correction_head_config" not in config:
         return args
     defaults = argparse.Namespace(llada3_fast="self-spec", tp_size=4)
     if args.max_running_requests not in (None, 1):
@@ -134,7 +154,7 @@ def _split_shards(root, full):
     return frozenset(whole), partial
 
 
-def _embedded_head(args, root, full, spec, *, legacy):
+def _embedded_head(args, root, full, spec):
     """Validate the export in every mode. Only self-spec uses its head."""
     if (
         not isinstance(spec, dict)
@@ -154,9 +174,7 @@ def _embedded_head(args, root, full, spec, *, legacy):
         or args.llada3_correction_head is not None
     ):
         return None
-    shards = {v for k, v in full.items() if k.startswith("correction_head.")}
-    source = next(iter(shards)) if legacy and len(shards) == 1 else INDEX
-    return str(root / source)
+    return str(root / INDEX)
 
 
 def configure_llada3_vl(server_args):
@@ -177,7 +195,7 @@ def configure_llada3_vl(server_args):
     if args.llada3_fast is None:
         raise ValueError("LLaDA3 Air vision flags require --llada3-fast")
     root = Path(args.model_path)
-    vl = _vl_config(root)
+    vl = load_llada3_vl_config(root)
     if not vl:
         return
     if args.load_format not in (
@@ -188,6 +206,7 @@ def configure_llada3_vl(server_args):
     ):
         raise ValueError("Packed LLaDA3 Air VL requires a safetensors loader")
 
+    text = _language_config(vl)
     full = _weight_map(root / INDEX)
     if not all(any(k.startswith(prefix) for k in full) for prefix in VISION):
         raise ValueError("Expected both vision tower and projector in the VL index")
@@ -196,60 +215,29 @@ def configure_llada3_vl(server_args):
     if not any(not k.startswith((*NON_TEXT, "p_head.")) for k in full):
         raise ValueError("Missing LLaDA3 Air language weights")
 
-    legacy = "correction_head_config" not in vl
-    if legacy:
-        config = root / "hybrid/text-config.json"
-        text = json.loads(config.read_bytes())
-        index = _weight_map(config.with_name("text-index.json"))
-        if {k: v for k, v in full.items() if not k.startswith(NON_TEXT)} != index:
-            raise ValueError("LLaDA3 text-index.json disagrees with the VL weight map")
-    else:
-        text = vl.get("text_config")
-        prior = vl.get("soldiff_config")
-        if not isinstance(text, dict) or text.get("model_type") != "bailing_hybrid":
-            raise ValueError("Expected an embedded LLaDA3 Air text_config")
-        if (
-            not isinstance(prior, dict)
-            or not prior.get("prior")
-            or "soldiff_config" in text
-        ):
-            raise ValueError("Expected a single root soldiff_config")
-        # M-RoPE sections belong to the image path. The text model keeps its
-        # normal rotary configuration and receives the prior in memory only.
-        text = dict(text, soldiff_config=prior)
-        text.pop("mrope_section", None)
-    spec = head_metadata(vl)
-    if text.get("architectures") != ["BailingMoeV3ForCausalLM"]:
-        raise ValueError(f"Expected a LLaDA3 Air language model in {root}")
-    if not legacy and spec is None:
+    spec = vl.get("correction_head_config")
+    if spec is None:
         raise ValueError("Missing LLaDA3 Air correction head metadata")
-    if any(k.startswith("correction_head.") for k in full) != (spec is not None):
+    if not any(k.startswith("correction_head.") for k in full):
         raise ValueError("LLaDA3 Air correction head metadata and index disagree")
 
-    if spec is not None and getattr(args, "weight_loader_disable_mmap", False):
+    if getattr(args, "weight_loader_disable_mmap", False):
         # Selective reads avoid materializing all vision weights on each TP rank.
         raise ValueError(
             "Unified LLaDA3 Air checkpoints require mmap for selective weight "
             "loading. Remove --weight-loader-disable-mmap."
         )
-    whole, partial = _split_shards(root, full)
-    if args.decrypted_config_file is not None and not (
-        legacy and args.decrypted_config_file == TEXT_CONFIG
-    ):
+    if args.decrypted_config_file is not None:
         raise ValueError("A packed LLaDA3 Air VL export provides its own text config")
 
     overrides = {"llada3_packed_vl": True}
-    if spec is not None:
-        head = _embedded_head(args, root, full, spec, legacy=legacy)
-        if head is not None:
-            overrides["llada3_correction_head"] = head
-    elif partial:
-        raise ValueError("Legacy LLaDA3 VL requires separate text and vision shards")
+    head = _embedded_head(args, root, full, spec)
+    if head is not None:
+        overrides["llada3_correction_head"] = head
+    whole, partial = _split_shards(root, full)
     if not args.disable_llada3_vision and args.llada3_vision_path is None:
         overrides["llada3_vision_path"] = args.model_path
     # This is a validated weight manifest, not a user-facing setting. Keep
     # it on this launch record rather than caching across model reloads.
-    server_args._llada3_checkpoint = AirCheckpoint(
-        None if legacy else text, whole, partial
-    )
+    server_args._llada3_checkpoint = AirCheckpoint(text, whole, partial)
     declare_resolution(server_args, "llada3_vl", **overrides)
