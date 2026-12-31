@@ -1,0 +1,25 @@
+docs/docs/advanced_features/speculative_decoding.mdx
+  s_2af2e12d6510ef::t_3c67df36c9c61b 585
+python/sglang/kernels/ops/attention/linear/kda_replayssm_tree_commit.py
+  s_2af2e12d6510ef::t_43c0372dbaece0 188
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "9a655d3b4e4ebded0044d821969e4a33067bf592",
+  "prompts": {},
+  "sessions": {
+    "s_2af2e12d6510ef": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1626c-636e-7212-9b43-ab63008a0954",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "xiaoqiu <xiaoqiu.gxx@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_3c67df36c9c61b": 71,
+    "t_43c0372dbaece0": 76
+  }
+}
